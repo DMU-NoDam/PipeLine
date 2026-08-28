@@ -1,0 +1,7 @@
+!!!! google api 호출 parameter 추가됨! include에  "hypermarket" 대형 쇼핑몰 추가!!
+!!!! place type 추가됨 cafe! (이거 google type 기준으로 처리해 버리는 걸로 수정하자!!! 
+
+
+!!!! main branch 에 수정사항 있음!!!
+1. 기본 db 이름 kanto 수정!!
+2. google api 에 includedTypes  추가하기!!

@@ -1,0 +1,590 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Nodam 통합 대시보드</title>
+    <style>
+        :root {
+            --primary-color: #2563eb;
+            --bg-color: #f8fafc;
+            --card-bg: #ffffff;
+            --text-main: #1e293b;
+            --text-muted: #64748b;
+            --border-color: #e2e8f0;
+            --success: #22c55e;
+            --error: #ef4444;
+            --info: #38bdf8;
+        }
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+            background-color: var(--bg-color); color: var(--text-main);
+            margin: 0; padding: 20px; display: flex; justify-content: center;
+        }
+        .container { width: 100%; max-width: 860px; }
+        header { margin-bottom: 20px; }
+        h1 { margin: 0; font-size: 1.5rem; font-weight: 700; }
+        h2 { font-size: 1.1rem; margin: 0 0 14px; }
+        .region-bar {
+            display: flex; align-items: flex-end; gap: 12px;
+            background: var(--card-bg); border: 1px solid var(--border-color);
+            border-radius: 12px; padding: 14px 16px; margin-bottom: 20px;
+        }
+        .section {
+            background: var(--card-bg); border: 1px solid var(--border-color);
+            border-radius: 14px; padding: 20px; margin-bottom: 22px;
+        }
+        .section.google { border-top: 4px solid var(--primary-color); }
+        .section.crawl { border-top: 4px solid var(--success); }
+        .stats-grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 12px; margin-bottom: 18px; }
+        .stat { background: var(--bg-color); border: 1px solid var(--border-color); border-radius: 10px; padding: 12px; text-align: center; }
+        .stat-label { font-size: 0.75rem; color: var(--text-muted); margin-bottom: 4px; }
+        .stat-value { font-size: 1.25rem; font-weight: 700; }
+        .progress-bar-bg { background: var(--border-color); height: 10px; border-radius: 5px; overflow: hidden; margin-top: 6px; }
+        .progress-bar-fill { background: var(--primary-color); height: 100%; width: 0%; transition: width 0.3s ease; }
+        .controls { display: flex; gap: 12px; align-items: flex-end; flex-wrap: wrap; margin-bottom: 16px; }
+        .input-group { display: flex; flex-direction: column; gap: 4px; }
+        label { font-size: 0.75rem; font-weight: 600; color: var(--text-muted); }
+        input { padding: 8px 12px; border: 1px solid var(--border-color); border-radius: 6px; font-size: 0.875rem; width: 110px; }
+        button { background: var(--primary-color); color: white; border: none; padding: 9px 18px; border-radius: 6px; font-weight: 600; cursor: pointer; transition: opacity 0.2s; }
+        button:hover { opacity: 0.9; }
+        button:disabled { opacity: 0.5; cursor: not-allowed; }
+        button.green { background: var(--success); }
+        button.stop { background: var(--error); }
+        .log-container { background: #1e293b; color: #f8fafc; padding: 14px; border-radius: 10px; font-family: 'Courier New', monospace; font-size: 0.8rem; height: 180px; overflow-y: auto; }
+        .log-entry { margin-bottom: 3px; line-height: 1.4; }
+        .log-time { color: #94a3b8; margin-right: 8px; }
+        .log-success { color: #4ade80; } .log-error { color: #fb7185; } .log-info { color: #38bdf8; }
+        .selection-card { border: 1px solid var(--border-color); border-radius: 8px; padding: 12px; cursor: pointer; transition: background 0.2s; }
+        .selection-card:hover { background: #f1f5f9; border-color: var(--primary-color); }
+        .selection-name { font-weight: 700; margin-bottom: 4px; }
+        .selection-address { font-size: 0.8rem; color: var(--text-muted); }
+        textarea { width: 100%; height: 120px; padding: 10px; border: 1px solid var(--border-color); border-radius: 6px; font-family: monospace; font-size: 0.8rem; box-sizing: border-box; }
+        .muted { font-size: 0.8rem; color: var(--text-muted); }
+    </style>
+</head>
+<body>
+<div class="container">
+    <header><h1>Nodam 통합 대시보드</h1></header>
+
+    <!-- 공통 지역 -->
+    <div class="region-bar">
+        <div class="input-group">
+            <label for="region">지역 (region)</label>
+            <input type="text" id="region" value="jp-tokyo">
+        </div>
+        <button onclick="refreshAll()">전체 상태 새로고침</button>
+        <span class="muted" id="conn-info">google.py:8111 · crawl.py:8102</span>
+    </div>
+
+    <!-- ===== 1. Google 적재 ===== -->
+    <div class="section google">
+        <h2>① Google 적재 (source → google place) · <span class="muted">google.py</span></h2>
+        <div class="stats-grid">
+            <div class="stat"><div class="stat-label">전체 후보</div><div id="g-total" class="stat-value">-</div></div>
+            <div class="stat"><div class="stat-label">완료</div><div id="g-processed" class="stat-value">-</div></div>
+            <div class="stat"><div class="stat-label">스킵</div><div id="g-skipped" class="stat-value">-</div></div>
+            <div class="stat"><div class="stat-label">사용자 대기</div><div id="g-user" class="stat-value">-</div></div>
+            <div class="stat"><div class="stat-label">남음</div><div id="g-remaining" class="stat-value">-</div></div>
+        </div>
+        <div class="stat-label" style="display:flex; justify-content:space-between;"><span>진행률</span><span id="g-pct">0%</span></div>
+        <div class="progress-bar-bg"><div id="g-fill" class="progress-bar-fill"></div></div>
+
+        <div class="controls" style="margin-top:16px;">
+            <div class="input-group"><label for="radius">반경 (m)</label><input type="number" id="radius" value="10" min="1"></div>
+            <div class="input-group"><label for="batchSize">배치 실행 (N)</label><input type="number" id="batchSize" value="10" min="1"></div>
+            <button id="btn-adopt">배치 적재 시작</button>
+            <button id="btn-load-users">수동 대기 불러오기</button>
+        </div>
+
+        <!-- 애매 결과 선택 -->
+        <div id="selection-area" class="section" style="display:none; border-color:var(--primary-color); margin:14px 0;">
+            <h3 style="margin-top:0;">수동 선택 대기</h3>
+            <p id="selection-msg" class="muted"></p>
+            <div id="selection-list" style="display:flex; flex-direction:column; gap:10px; max-height:360px; overflow-y:auto;"></div>
+            <button id="btn-cancel-selection" class="stop" style="margin-top:12px; width:100%;">창 닫기</button>
+        </div>
+
+        <!-- 수동 도구 -->
+        <details style="margin-top:12px;">
+            <summary class="muted" style="cursor:pointer;">수동 도구 (직접 저장 / 스킵)</summary>
+            <div style="margin-top:12px; display:flex; flex-direction:column; gap:14px;">
+                <div>
+                    <div class="input-group" style="margin-bottom:8px;"><label for="direct-source-id">source_id</label><input type="number" id="direct-source-id" style="width:200px;" placeholder="예: 123"></div>
+                    <label for="direct-json">Google Place JSON</label>
+                    <textarea id="direct-json" placeholder='{"id":"...","displayName":{"text":"..."}, ...}'></textarea>
+                    <button id="btn-direct-submit" style="margin-top:8px;">데이터 직접 저장 (PUT)</button>
+                </div>
+                <div style="display:flex; gap:12px; align-items:flex-end;">
+                    <div class="input-group"><label for="skip-source-id">스킵할 source_id</label><input type="number" id="skip-source-id" style="width:150px;" placeholder="예: 123"></div>
+                    <button id="btn-direct-skip" class="stop">스킵 등록</button>
+                </div>
+            </div>
+        </details>
+    </div>
+
+    <!-- ===== 2. 크롤링 ===== -->
+    <div class="section crawl">
+        <h2>② 크롤링 (google place → crawl) · <span class="muted">crawl.py</span></h2>
+        <div class="stats-grid" style="grid-template-columns: repeat(4, 1fr);">
+            <div class="stat"><div class="stat-label">전체 대상</div><div id="c-total" class="stat-value">-</div></div>
+            <div class="stat"><div class="stat-label">크롤 완료</div><div id="c-crawled" class="stat-value">-</div></div>
+            <div class="stat"><div class="stat-label">분석 완료</div><div id="c-analyzed" class="stat-value">-</div></div>
+            <div class="stat"><div class="stat-label">분석 대기</div><div id="c-ready" class="stat-value">-</div></div>
+        </div>
+        <div class="stat-label" id="c-detail" style="margin-bottom:4px;">행: - · 미시작: - · 진행중: -</div>
+        <div class="stat-label" id="c-phase" style="margin-bottom:8px;">상태: idle</div>
+        <div class="controls" style="margin-top:8px;">
+            <div class="input-group"><label for="crawlRetry">재시도 (총 시도)</label><input type="number" id="crawlRetry" min="1" value="2" style="width:90px;"></div>
+            <button id="btn-crawl-start" class="green">선택 site 크롤 시작</button>
+            <button onclick="refreshCrawl()">↻ 새로고침</button>
+        </div>
+
+        <!-- 사이트별: 선택 · 상태 · 완료개수 · 개수(count) · GUI -->
+        <div style="margin-top:12px; border-top:1px dashed var(--border-color); padding-top:10px;">
+            <div class="muted" style="margin-bottom:6px;">사이트별 상태 <span id="svc-summary"></span> — 체크한 site만 크롤. 개수 비우면 전체 소진.</div>
+            <div id="site-table">확인 전…</div>
+        </div>
+    </div>
+
+    <!-- ===== 3. 검증 ===== -->
+    <div class="section validate">
+        <h2>③ 검증 (crawl → 검증) · <span class="muted">validate.py</span></h2>
+        <p class="muted" style="margin:4px 0 10px;">크롤 결과를 Google 앵커(전화·지역토큰)로 검증해 <b>유력 글만</b> 남기고, 통과 부족 장소는 버립니다. (site·google_review는 자동 통과)</p>
+        <div class="stats-grid" style="grid-template-columns: repeat(3, 1fr);">
+            <div class="stat"><div class="stat-label">검증 대기</div><div id="v-to-validate" class="stat-value">-</div></div>
+            <div class="stat"><div class="stat-label">검증 완료</div><div id="v-validated" class="stat-value">-</div></div>
+            <div class="stat"><div class="stat-label">검증 버림</div><div id="v-discarded" class="stat-value">-</div></div>
+        </div>
+        <div class="controls" style="margin-top:8px;">
+            <div class="input-group"><label for="validateBatch">건수 (비우면 전체)</label><input type="number" id="validateBatch" min="1" placeholder="예: 10"></div>
+            <button id="btn-validate-start" class="green">검증 시작</button>
+        </div>
+    </div>
+
+    <!-- ===== 4. 분석 ===== -->
+    <div class="section analyze">
+        <h2>④ 분석 (검증 통과 → crawl-result) · <span class="muted">llm.py</span></h2>
+        <p class="muted" style="margin:4px 0 10px;"><b>검증 통과분만</b> LLM으로 7개 속성(장소유형·가격·테마·계절·날씨·요약·소요시간) 추출.</p>
+        <div class="stats-grid" style="grid-template-columns: repeat(2, 1fr);">
+            <div class="stat"><div class="stat-label">분석 대기</div><div id="a-ready" class="stat-value">-</div></div>
+            <div class="stat"><div class="stat-label">분석 완료</div><div id="a-analyzed" class="stat-value">-</div></div>
+        </div>
+        <div class="stat-label" id="a-phase" style="margin:4px 0 8px;">상태: idle</div>
+        <div class="controls">
+            <div class="input-group"><label for="analyzeBatch">건수 (비우면 전체)</label><input type="number" id="analyzeBatch" min="1" placeholder="예: 10"></div>
+            <button id="btn-analyze-start" class="green">분석 시작</button>
+        </div>
+    </div>
+
+    <!-- ===== 5. Export (실서비스 place) ===== -->
+    <div class="section">
+        <h2>⑤ Export (crawl-result → 실서비스 place) · <span class="muted">crawl.py</span></h2>
+        <p class="muted" style="margin:4px 0 10px;">분석 완료분을 실서비스 <b>place</b> 테이블로 UPSERT(google_id 기준 덮어쓰기). <b>region.code 없으면 중단.</b></p>
+        <div class="controls">
+            <button id="btn-export" class="green">place로 export</button>
+        </div>
+        <div class="stat-label" id="export-result" style="margin-top:8px;">-</div>
+    </div>
+
+    <!-- ===== 6. Back Source (앱 생성 place 편입) ===== -->
+    <div class="section">
+        <h2>⑥ Back Source (앱 생성 place → 크롤 대상) · <span class="muted">crawl.py</span></h2>
+        <p class="muted" style="margin:4px 0 10px;">앱이 만든 <b>CREATED</b> place를 크롤 source로 편입 → ②크롤~⑤export 돌면 <b>CRAWLED</b>로 갱신.</p>
+        <div class="stats-grid" style="grid-template-columns: repeat(4, 1fr);">
+            <div class="stat"><div class="stat-label">CREATED</div><div id="bs-created" class="stat-value">-</div></div>
+            <div class="stat"><div class="stat-label">편입됨</div><div id="bs-ingested" class="stat-value">-</div></div>
+            <div class="stat"><div class="stat-label">대기</div><div id="bs-pending" class="stat-value">-</div></div>
+            <div class="stat"><div class="stat-label">CRAWLED</div><div id="bs-crawled" class="stat-value">-</div></div>
+        </div>
+        <div class="controls" style="margin-top:8px;">
+            <button id="btn-back-source" class="green">source로 편입</button>
+        </div>
+        <div class="stat-label" id="bs-result" style="margin-top:8px;">-</div>
+    </div>
+
+    <div class="log-container" id="log"><div class="log-entry log-info">시스템 준비됨.</div></div>
+</div>
+
+<script>
+    const API_GOOGLE = "http://localhost:8111";
+    const API_CRAWL  = "http://localhost:8102";   // 관제탑: 크롤/검증/분석/GUI 제어 모두 여기 경유
+    const logEl = document.getElementById('log');
+    const selectionArea = document.getElementById('selection-area');
+    const selectionList = document.getElementById('selection-list');
+    const selectionMsg = document.getElementById('selection-msg');
+    let isProcessing = false;
+
+    const getRegion = () => document.getElementById('region').value.trim() || 'jp-tokyo';
+
+    function addLog(msg, type = 'info') {
+        const e = document.createElement('div');
+        e.className = `log-entry log-${type}`;
+        e.innerHTML = `<span class="log-time">[${new Date().toLocaleTimeString()}]</span>${msg}`;
+        logEl.appendChild(e); logEl.scrollTop = logEl.scrollHeight;
+    }
+
+    // ---------- Google 적재 ----------
+    async function updateGoogleStatus() {
+        try {
+            const r = await fetch(`${API_GOOGLE}/status?region=${getRegion()}`);
+            const d = await r.json();
+            document.getElementById('g-total').innerText = (d.total ?? 0).toLocaleString();
+            document.getElementById('g-processed').innerText = (d.processed ?? 0).toLocaleString();
+            document.getElementById('g-skipped').innerText = (d.skipped ?? 0).toLocaleString();
+            document.getElementById('g-user').innerText = (d.user ?? 0).toLocaleString();
+            document.getElementById('g-remaining').innerText = (d.remaining ?? 0).toLocaleString();
+            if (d.coordless) document.getElementById('g-total').innerText += ` (좌표없음 ${d.coordless})`;
+            document.getElementById('g-pct').innerText = d.percentage ?? '0%';
+            document.getElementById('g-fill').style.width = d.percentage ?? '0%';
+        } catch (e) { addLog(`[google] 상태 조회 실패: ${e.message}`, 'error'); }
+    }
+
+    function formatHours(hours) {
+        if (!hours || !hours.periods) return '영업시간 정보 없음';
+        return hours.periods.map(p => {
+            const o = `${p.open.hour}:${String(p.open.minute).padStart(2,'0')}`;
+            const c = p.close ? `${p.close.hour}:${String(p.close.minute).padStart(2,'0')}` : '연중무휴';
+            return `[${p.open.day}] ${o}-${c}`;
+        }).join(', ');
+    }
+
+    function showSelection(sourceId, sourceName, places) {
+        selectionArea.style.display = 'block';
+        selectionMsg.innerHTML = `<strong>후보:</strong> ${sourceName || ''} [source_id: ${sourceId}] — 검색결과 ${places.length}개. 선택하거나 스킵하세요.`;
+        selectionList.innerHTML = '';
+
+        const skipBtn = document.createElement('button');
+        skipBtn.innerText = "이 후보 스킵 (목록에서 제외)";
+        skipBtn.className = "stop"; skipBtn.style.width = "100%";
+        skipBtn.onclick = async () => {
+            if (confirm("이 후보를 스킵하시겠습니까?")) { await skipSource(sourceId); selectionArea.style.display = 'none'; }
+        };
+        selectionList.appendChild(skipBtn);
+
+        if (places.length === 0) {
+            const n = document.createElement('div');
+            n.style.cssText = 'padding:16px;text-align:center;color:var(--error);';
+            n.innerText = "검색 결과 없음. 반경을 넓히거나 스킵하세요.";
+            selectionList.appendChild(n);
+        }
+        places.forEach(place => {
+            const card = document.createElement('div');
+            card.className = 'selection-card';
+            card.innerHTML = `
+                <div class="selection-name">${place.displayName?.text || '이름 없음'}</div>
+                <div class="selection-address">${place.formattedAddress || ''}</div>
+                <div style="font-size:0.8rem;margin-top:5px;">
+                    <span style="color:#f59e0b;">★ ${place.rating || '0.0'}</span> ·
+                    <a href="${place.googleMapsUri}" target="_blank">Google Maps</a>
+                </div>
+                <div class="muted" style="margin-top:5px;border-top:1px solid #eee;padding-top:5px;">영업: ${formatHours(place.regularOpeningHours)}</div>`;
+            card.onclick = () => submitManual(sourceId, place);
+            selectionList.appendChild(card);
+        });
+        selectionArea.scrollIntoView({ behavior: 'smooth' });
+    }
+
+    async function submitManual(sourceId, placeData) {
+        try {
+            const r = await fetch(`${API_GOOGLE}/google/${sourceId}?region=${getRegion()}`, {
+                method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(placeData)
+            });
+            const d = await r.json();
+            if (d.status === 'success') { addLog(`수동 저장 성공: ${d.message}`, 'success'); selectionArea.style.display = 'none'; await updateGoogleStatus(); }
+            else addLog(`수동 저장 실패: ${d.detail || d.message}`, 'error');
+        } catch (e) { addLog(`네트워크 에러: ${e.message}`, 'error'); }
+    }
+
+    async function skipSource(sourceId) {
+        try {
+            const r = await fetch(`${API_GOOGLE}/google/skip/${sourceId}?region=${getRegion()}`, { method: 'POST' });
+            const d = await r.json();
+            if (d.status === 'success') { addLog(`스킵 완료: ${d.message}`, 'info'); await updateGoogleStatus(); return true; }
+        } catch (e) { addLog(`스킵 실패: ${e.message}`, 'error'); }
+        return false;
+    }
+
+    async function adoptOne(radius) {
+        try {
+            const r = await fetch(`${API_GOOGLE}/google?region=${getRegion()}&radius=${radius}`, { method: 'POST' });
+            const d = await r.json();
+            if (d.status === 'done') { addLog(`완료: ${d.message}`, 'success'); return { stop: true, done: true }; }
+            if (d.status === 'success') { addLog(`적재 성공: ${d.message}`, 'success'); return { stop: false }; }
+            if (d.status === 'ambiguous') {
+                addLog(`애매(${d.found_count}건): source_id ${d.source_id} → 수동 선택 필요`, 'info');
+                showSelection(d.source_id, d.source_name, d.places || []);
+                return { stop: true };
+            }
+            addLog(`오류: ${d.detail || d.message || '알 수 없음'}`, 'error');
+            return { stop: true };
+        } catch (e) { addLog(`네트워크 에러: ${e.message}`, 'error'); return { stop: true }; }
+    }
+
+    document.getElementById('btn-adopt').addEventListener('click', async () => {
+        if (isProcessing) return;
+        const radius = document.getElementById('radius').value;
+        const n = parseInt(document.getElementById('batchSize').value);
+        if (isNaN(n) || n < 1) { addLog("배치 횟수를 확인하세요.", "error"); return; }
+        isProcessing = true;
+        const btn = document.getElementById('btn-adopt'); btn.disabled = true;
+        selectionArea.style.display = 'none';
+        addLog(`Google 적재 배치 시작 (${n}건)...`, 'info');
+        for (let i = 0; i < n; i++) {
+            addLog(`적재 진행 (${i + 1}/${n})...`, 'info');
+            const res = await adoptOne(radius);
+            await updateGoogleStatus();
+            if (res.stop) { if (!res.done) addLog("배치를 중단합니다 (수동 처리 필요).", 'error'); break; }
+            await new Promise(r => setTimeout(r, 400));
+        }
+        addLog("Google 적재 배치 종료.", 'info');
+        isProcessing = false; btn.disabled = false;
+    });
+
+    document.getElementById('btn-cancel-selection').onclick = () => { selectionArea.style.display = 'none'; };
+
+    // 밀린 수동 선택(-user) 대기 목록을 불러와 첫 건을 표시
+    document.getElementById('btn-load-users').addEventListener('click', async () => {
+        try {
+            const r = await fetch(`${API_GOOGLE}/google/user?region=${getRegion()}`);
+            const d = await r.json();
+            if (!d.count) { addLog('수동 대기(-user) 없음.', 'info'); selectionArea.style.display = 'none'; return; }
+            addLog(`수동 대기 ${d.count}건. 첫 건 표시.`, 'info');
+            const it = d.items[0];
+            showSelection(it.source_id, it.source_name, it.places || []);
+        } catch (e) { addLog(`대기 목록 조회 실패: ${e.message}`, 'error'); }
+    });
+
+    document.getElementById('btn-direct-submit').onclick = async () => {
+        const sid = document.getElementById('direct-source-id').value;
+        const js = document.getElementById('direct-json').value;
+        if (!sid || !js) { alert("source_id와 JSON을 입력하세요."); return; }
+        try {
+            const place = JSON.parse(js);
+            await submitManual(sid, place);
+            document.getElementById('direct-json').value = ''; document.getElementById('direct-source-id').value = '';
+        } catch (e) { addLog(`JSON 파싱 에러: ${e.message}`, 'error'); alert("올바른 JSON이 아닙니다."); }
+    };
+
+    document.getElementById('btn-direct-skip').onclick = async () => {
+        const sid = document.getElementById('skip-source-id').value;
+        if (!sid) { alert("스킵할 source_id를 입력하세요."); return; }
+        if (confirm(`source_id ${sid}를 스킵하시겠습니까?`)) {
+            if (await skipSource(sid)) document.getElementById('skip-source-id').value = '';
+        }
+    };
+
+    // ---------- 크롤링 (상태 + 사이트별 테이블 통합) ----------
+    // /status(DB 지표+실행상태) 와 /services(up/gui) 를 함께 받아 상단 지표 + 사이트별 행을 렌더.
+    async function refreshCrawl() {
+        let d, svc;
+        try {
+            const [sr, vr] = await Promise.all([
+                fetch(`${API_CRAWL}/status/${getRegion()}`),
+                fetch(`${API_CRAWL}/services`),
+            ]);
+            d = await sr.json();
+            svc = await vr.json();
+        } catch (e) {
+            document.getElementById('site-table').innerHTML =
+                `<span class="muted">관제탑(crawl.py) 응답 없음: ${e.message}</span>`;
+            return;
+        }
+        // 상단 지표
+        document.getElementById('c-total').innerText = (d.total ?? 0).toLocaleString();
+        document.getElementById('c-crawled').innerText = (d.fully_crawled ?? 0).toLocaleString();
+        document.getElementById('c-analyzed').innerText = (d.analyzed ?? 0).toLocaleString();
+        document.getElementById('c-ready').innerText = (d.ready ?? 0).toLocaleString();
+        document.getElementById('a-ready').innerText = (d.ready ?? 0).toLocaleString();
+        document.getElementById('a-analyzed').innerText = (d.analyzed ?? 0).toLocaleString();
+        document.getElementById('a-phase').innerText =
+            `상태: ${d.running && d.phase === 'analyzing' ? '분석 중' : 'idle'}`;
+        document.getElementById('v-to-validate').innerText = (d.to_validate ?? 0).toLocaleString();
+        document.getElementById('v-validated').innerText = (d.validated ?? 0).toLocaleString();
+        document.getElementById('v-discarded').innerText = (d.verify_discarded ?? 0).toLocaleString();
+        document.getElementById('c-detail').innerText =
+            `행: ${d.rows_total ?? 0} (성공 ${d.rows_success ?? 0}/실패 ${d.rows_fail ?? 0}) · 미시작: ${d.not_started ?? 0} · 진행중: ${d.in_progress ?? 0}`;
+        document.getElementById('c-phase').innerText = `상태: ${d.running ? '실행 중' : 'idle'} (${d.phase ?? 'idle'})`;
+        if (d.error) addLog(`[crawl] 상태 경고: ${d.error}`, 'error');
+        // 사이트별 테이블
+        document.getElementById('svc-summary').innerText = `(${svc.up_count ?? 0}/${svc.count ?? 0} 기동)`;
+        renderSiteTable(svc.services || [], d.per_site || {}, d.services || {}, d.total ?? 0);
+    }
+
+    // 사이트별 행: [체크] name:port · 상태 · 완료 s/total · [개수] · [GUI]
+    function renderSiteTable(services, per, runServices, total) {
+        const box = document.getElementById('site-table');
+        box.innerHTML = '';
+        if (!services.length) { box.innerText = 'crawl-site 목록 비어있음'; return; }
+        services.forEach(s => {
+            const p = per[s.name] || {};
+            const rs = runServices && runServices[s.name];
+            const color = s.up ? '#16a34a' : '#dc2626';
+            const row = document.createElement('div');
+            row.style.cssText = 'display:flex; align-items:center; gap:12px; padding:6px 0; border-bottom:1px solid var(--border-color); font-size:0.85rem; flex-wrap:wrap;';
+
+            const cbWrap = document.createElement('label');
+            cbWrap.style.cssText = 'display:flex; align-items:center; gap:6px; min-width:150px; cursor:pointer;';
+            const cb = document.createElement('input');
+            cb.type = 'checkbox'; cb.className = 'svc-check'; cb.value = s.name; cb.checked = s.up;
+            cbWrap.appendChild(cb);
+            const nm = document.createElement('span'); nm.style.color = color; nm.style.fontWeight = '600';
+            nm.innerText = `${s.up ? '●' : '○'} ${s.name}:${s.port ?? '?'}`;
+            cbWrap.appendChild(nm);
+            row.appendChild(cbWrap);
+
+            const st = document.createElement('span'); st.style.cssText = 'min-width:80px;';
+            st.innerHTML = rs ? `<b style="color:#2563eb;">▶ ${rs.status}</b>` : (s.up ? '<span class="muted">대기</span>' : `<span style="color:#dc2626;">${s.error || '꺼짐'}</span>`);
+            row.appendChild(st);
+
+            const done = document.createElement('span'); done.style.minWidth = '210px';
+            done.innerHTML = `완료 <b>${p.crawled ?? 0}</b>/${total} <span class="muted">(성공 ${p.success ?? 0}/실패 ${p.fail ?? 0})</span> · 남은 <b>${p.remaining ?? 0}</b>`;
+            row.appendChild(done);
+
+            const cnt = document.createElement('input');
+            cnt.type = 'number'; cnt.min = '1'; cnt.placeholder = '개수'; cnt.id = `cnt-${s.name}`;
+            cnt.style.cssText = 'width:72px;'; cnt.title = '이 site 크롤 개수(비우면 전체)';
+            row.appendChild(cnt);
+
+            if (s.up && (s.gui_mode === true || s.gui_mode === false)) {
+                const g = document.createElement('button');
+                g.style.cssText = 'padding:2px 8px; font-size:0.75rem;';
+                g.innerText = `GUI:${s.gui_mode ? 'ON' : 'OFF'}`;
+                g.classList.toggle('green', s.gui_mode);
+                g.title = `${s.name} 브라우저 GUI 끄기/켜기`;
+                g.onclick = () => setGui(s.name, !s.gui_mode);
+                row.appendChild(g);
+            }
+            box.appendChild(row);
+        });
+    }
+
+    // 선택 site 크롤 시작 (site별 개수 포함 → sites=name:N,...)
+    document.getElementById('btn-crawl-start').addEventListener('click', async () => {
+        const checked = Array.from(document.querySelectorAll('.svc-check:checked')).map(c => c.value);
+        if (document.querySelectorAll('.svc-check').length && checked.length === 0) {
+            addLog('크롤할 site를 하나 이상 체크하세요.', 'error'); return;
+        }
+        const specs = checked.map(n => {
+            const el = document.getElementById(`cnt-${n}`);
+            const v = el && el.value ? parseInt(el.value) : null;
+            return v ? `${n}:${v}` : n;
+        });
+        const retry = document.getElementById('crawlRetry').value;
+        const p = new URLSearchParams();
+        if (retry) p.set('retry', parseInt(retry));
+        if (specs.length) p.set('sites', specs.join(','));
+        try {
+            const r = await fetch(`${API_CRAWL}/crawl/${getRegion()}?${p.toString()}`, { method: 'POST' });
+            const d = await r.json();
+            if (d.status === 'busy') addLog(`이미 실행 중: ${d.region} (${d.phase})`, 'error');
+            else {
+                const st = Array.isArray(d.sites)
+                    ? d.sites.map(x => Array.isArray(x) ? `${x[0]}:${x[1] ?? '전체'}` : x).join(', ')
+                    : (d.sites || '전체');
+                addLog(`크롤 시작 [${st}] retry=${d.retry}`, 'success');
+            }
+            setTimeout(refreshCrawl, 1500);
+        } catch (e) { addLog(`[crawl] 시작 실패: ${e.message}`, 'error'); }
+    });
+
+    // ---------- ③ 검증 (validate.py) ----------
+    document.getElementById('btn-validate-start').addEventListener('click', async () => {
+        try {
+            const batch = document.getElementById('validateBatch').value;
+            let url = `${API_CRAWL}/validate/${getRegion()}`;
+            if (batch) url += `?batch=${parseInt(batch)}`;
+            const r = await fetch(url, { method: 'POST' });
+            const d = await r.json();
+            if (d.status === 'busy') addLog(`이미 실행 중: ${d.region} (${d.phase})`, 'error');
+            else addLog(`검증 시작 (${d.region || getRegion()}${d.batch ? `, batch=${d.batch}` : ', 전체'})`, 'success');
+            setTimeout(refreshCrawl, 1500);
+        } catch (e) { addLog(`[validate] 시작 실패: ${e.message}`, 'error'); }
+    });
+
+    // ---------- ④ 분석 (llm.py) ----------
+    document.getElementById('btn-analyze-start').addEventListener('click', async () => {
+        try {
+            const batch = document.getElementById('analyzeBatch').value;
+            let url = `${API_CRAWL}/analyze/${getRegion()}`;
+            if (batch) url += `?batch=${parseInt(batch)}`;
+            const r = await fetch(url, { method: 'POST' });
+            const d = await r.json();
+            if (d.status === 'busy') addLog(`이미 실행 중: ${d.region} (${d.phase})`, 'error');
+            else addLog(`분석 시작 (${d.region || getRegion()}${d.batch ? `, batch=${d.batch}` : ', 전체'})`, 'success');
+            setTimeout(refreshCrawl, 1500);
+        } catch (e) { addLog(`[analyze] 시작 실패: ${e.message}`, 'error'); }
+    });
+
+    // ---------- ⑤ Export (crawl.py → 실서비스 place) ----------
+    document.getElementById('btn-export').addEventListener('click', async () => {
+        const el = document.getElementById('export-result');
+        el.innerText = 'export 중…';
+        addLog(`[export] 시작 region=${getRegion()}`, 'info');
+        try {
+            const r = await fetch(`${API_CRAWL}/export/${getRegion()}`, { method: 'POST' });
+            const d = await r.json();
+            if (d.status === 'success') {
+                el.innerText = `완료: ${d.exported}건 (선택컬럼=${(d.optional_columns||[]).join(',')||'없음'}, place-open=${d.place_open})`;
+                addLog(`[export] 완료: ${d.exported}건 place 반영`, 'success');
+            } else {
+                el.innerText = `중단: ${d.message}`;
+                addLog(`[export] 중단: ${d.message}`, 'error');
+            }
+        } catch (e) {
+            el.innerText = `실패: ${e.message}`;
+            addLog(`[export] 실패: ${e.message}`, 'error');
+        }
+    });
+
+    // ---------- ⑥ Back Source (crawl.py → source 편입) ----------
+    async function refreshBackSource() {
+        try {
+            const r = await fetch(`${API_CRAWL}/back-source/${getRegion()}/status`);
+            const d = await r.json();
+            if (d && d.status === 'error') return;
+            document.getElementById('bs-created').innerText = (d.created_total ?? 0).toLocaleString();
+            document.getElementById('bs-ingested').innerText = (d.ingested ?? 0).toLocaleString();
+            document.getElementById('bs-pending').innerText = (d.pending ?? 0).toLocaleString();
+            document.getElementById('bs-crawled').innerText = (d.crawled_total ?? 0).toLocaleString();
+        } catch (e) { /* 대시보드 조회 실패는 무시 */ }
+    }
+    document.getElementById('btn-back-source').addEventListener('click', async () => {
+        const el = document.getElementById('bs-result');
+        el.innerText = '편입 중…';
+        addLog(`[back-source] 편입 시작 region=${getRegion()}`, 'info');
+        try {
+            const r = await fetch(`${API_CRAWL}/back-source/${getRegion()}`, { method: 'POST' });
+            const d = await r.json();
+            if (d.status === 'success') {
+                el.innerText = `편입 완료: ${d.ingested}건 (이후 ②크롤 → … → ⑤export 실행)`;
+                addLog(`[back-source] 편입 ${d.ingested}건`, 'success');
+                refreshBackSource();
+            } else {
+                el.innerText = `중단: ${d.message}`;
+                addLog(`[back-source] 중단: ${d.message}`, 'error');
+            }
+        } catch (e) {
+            el.innerText = `실패: ${e.message}`;
+            addLog(`[back-source] 실패: ${e.message}`, 'error');
+        }
+    });
+
+    // ---------- 브라우저 GUI 제어 (crawl.py 프록시) ----------
+    async function setGui(site, on) {
+        addLog(`${site} GUI ${on ? 'ON' : 'OFF'} 전환 중… (브라우저 재시작)`, 'info');
+        try {
+            const r = await fetch(`${API_CRAWL}/gui/${site}?on=${on}`, { method: 'POST' });
+            const d = await r.json();
+            if (d.status === 'ok') addLog(`${site} GUI → ${on ? 'ON' : 'OFF'}`, 'success');
+            else addLog(`${site} GUI 전환 실패: ${d.error || d.message}`, 'error');
+            refreshCrawl();
+        } catch (e) { addLog(`[gui] ${site} 실패: ${e.message}`, 'error'); }
+    }
+
+    // ---------- 공통 ----------
+    function refreshAll() { updateGoogleStatus(); refreshCrawl(); refreshBackSource(); }
+    refreshAll();
+</script>
+</body>
+</html>

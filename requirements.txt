@@ -1,0 +1,24 @@
+# Nodam Crawl — Python dependencies
+# 설치: pip install -r requirements.txt
+# 크롤링 서비스(naver/site/note)는 추가로 브라우저 필요: playwright install chromium
+
+# --- 공통 (google.py / crawl.py / *Service.py / llm.py) ---
+fastapi==0.136.1
+uvicorn==0.46.0
+httpx==0.28.1
+mysql-connector-python==9.7.0
+python-dotenv           # .env 로드 (repo.py의 load_dotenv)
+
+# --- 크롤링 서비스 (naverService/siteService/noteService) ---
+playwright==1.59.0
+
+# --- validate.py 명사 추출 (next.md) ---
+# 없어도 서비스는 돈다 — 미설치 시 기존 CJK bigram으로 자동 폴백한다(로그 경고).
+# sudachidict-core는 날짜 버전이라 반드시 핀한다(사전이 바뀌면 추출 결과가 바뀜).
+kiwipiepy==0.23.2              # 한국어: 명사(NNG/NNP)만 추출, 조사·어미 제거
+sudachipy==0.6.11              # 일본어: 명사(普通名詞/固有名詞)만 추출, split mode A
+sudachidict-core==20260723     # Sudachi 사전 (설치 시 ~72MB 다운로드)
+
+# --- nearby.py (source seed 격자 스캔 도구) ---
+requests
+shapely

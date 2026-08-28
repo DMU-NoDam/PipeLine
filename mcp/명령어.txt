@@ -1,0 +1,11 @@
+python3 -m venv env
+source venv/bin/activate
+
+pip install playwright
+playwright install chromium
+
+pip install mcp playwright playwright-stealth
+
+python -m playwright open https://google.coms
+
+playwrightSetting.md, note_analysis.json

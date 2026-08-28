@@ -1,0 +1,29 @@
+{
+  "site_name": "ameblo",
+  "language": "ja",
+  "search_url_pattern": "https://search.ameba.jp/search.html?q={query}",
+  "navigation_flow": [
+    "1. Navigate to the search URL directly with the query.",
+    "2. Wait for the search results to load (list_item_selector).",
+    "3. Extract article links and titles from the result list.",
+    "4. Iterate through each link to extract full content."
+  ],
+  "list_item_selector": "li.PcEntryListItem",
+  "title_selector": ".PcEntryListItem_EntryTitle",
+  "link_selector": "a.PcEntryListItem_Link",
+  "content_selector": "#entryBody, .skin-entryBody",
+  "noise_selectors": [
+    "#globalHeader",
+    "#globalFooter",
+    ".skin-header",
+    ".skin-footer",
+    ".skin-sidebar",
+    ".skin-entryHeader",
+    ".skin-entryFooter",
+    ".amb-header",
+    ".amb-footer",
+    ".amb-ad",
+    "[data-gacode='header']",
+    "[data-gacode='footer']"
+  ]
+}

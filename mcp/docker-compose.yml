@@ -1,0 +1,7 @@
+services:
+  gemini-playwright:
+    container_name : crawl
+    image: mcr.microsoft.com/playwright:v1.49.0-jammy
+    tty: true
+    stdin_open: true
+    working_dir: /app

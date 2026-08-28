@@ -1,0 +1,46 @@
+{
+  "site_name": "hatena",
+  "language": "ja",
+  "_schema_note": "はてな 통합검색(https://www.hatena.ne.jp/o/search/top)은 Google Programmable Search(CSE, cx=015480583267785814064:4hhjs6r-sr8) 오버레이다. 따라서 note/ameblo와 달리 검색 URL 직접 진입이 불가능하고 search_mode=form(입력창 fill + Enter)만 동작한다. 검증 결과: (1) #gsc.q= 해시 URL은 cold load에서 검색이 실행되지 않음, (2) cse.google.com 직접 진입도 빈 셸만 반환, (3) blog.hatena.ne.jp/-/search 는 404. 결과 카드는 a.gs-title이 제목/표시URL 2개로 중복되므로 href dedupe 필수. b.hatena.ne.jp(북마크 목록/코멘트 페이지)는 기사 본문이 없어 link_href_pattern으로 배제.",
+  "search_mode": "form",
+  "search_top_url": "https://www.hatena.ne.jp/o/search/top",
+  "search_input_selector": "input[name=search]",
+  "submit_key": "Enter",
+  "navigation_flow": [
+    "1. Navigate to search_top_url (CSE overlay page).",
+    "2. Fill search_input_selector with the query and press submit_key.",
+    "3. Poll for list_item_selector until CSE renders the result cards.",
+    "4. Extract a.gs-title hrefs, dedupe, filter by link_href_pattern (blog entries only).",
+    "5. Visit each entry and extract the longest .entry-content match."
+  ],
+  "list_item_selector": ".gsc-expansionArea .gsc-webResult.gsc-result",
+  "link_selector": "a.gs-title[href]",
+  "link_href_pattern": "^https?://(?!b\\.hatena\\.ne\\.jp)[^/]+/entry/",
+  "ad_container_selectors": [
+    ".gsc-adBlock",
+    ".gsc-adBlockVertical",
+    ".gsc-adBlockNoHeight"
+  ],
+  "title_selector": ".entry-title",
+  "date_selector": ".entry-date time, .entry-date, time",
+  "content_selector": ".entry-content.hatenablog-entry",
+  "content_fallback_selectors": [
+    ".entry-content",
+    "#main-inner .entry-content",
+    "#main"
+  ],
+  "content_pick": "longest",
+  "noise_selectors": [
+    ".variable-mobileWeb-ad",
+    ".google-afc-user-container",
+    ".entry-footer",
+    ".entry-tags",
+    ".social-buttons",
+    ".hatena-star-container",
+    ".hatena-module",
+    ".related-entries",
+    ".comment-box",
+    "#box2",
+    ".entry-header-menu"
+  ]
+}

@@ -1,0 +1,48 @@
+{
+  "site_name": "tistory",
+  "language": "ko",
+  "_schema_note": "2026-07 MCP 실측. 티스토리 통합검색(https://www.tistory.com/search)은 Next.js 앱라우터로 결과가 클라이언트 XHR(/api/v1/search/posts) 렌더 → 이동 직후 DOM을 읽으면 빈 결과로 보이므로 list_item_selector 명시 대기 필수. 카드가 아니라 <a>를 직접 잡는 flat 모드(link_selector=\"\"). 검색 결과에 커스텀 도메인 블로그(lovely-days.co.kr, racetory.com 등, 30건 중 3건)가 섞여 나오는데 동일 티스토리 스킨이라 본문 셀렉터가 같음 → link_href_pattern은 host를 열어두고 경로 형태(/{숫자} | /entry/)로 판별하고 서비스 페이지(www/notice)만 배제. 본문은 스킨 6종 실측에서 .contents_style이 6/6 존재해 1순위. .tt_article_useless_p_margin은 신형 에디터에만 삽입(4/6)이라 폴백. .entry-content/.article-view는 태그·댓글 등 잉여 포함, #tt-body-page는 페이지 전체라 폴백에서도 제외. 폴백은 '첫 매치 채택'(순차)이며 longest를 쓰면 항상 잉여 래퍼가 이겨 노이즈가 늘어남. 애드센스(ins.adsbygoogle 14개, iframe 2개)가 .contents_style 내부에 삽입되므로 제거 후 추출. 결과 0건이면 .list_tistory_top 자체가 없고 .empty_area가 뜨므로 wait_for 타임아웃이 곧 0건 판정.",
+  "search_url_pattern": "https://www.tistory.com/search?keyword={query}&type=post&sort=ACCURACY&page=1",
+  "navigation_flow": [
+    "1. URL 인코딩한 검색어로 search_url_pattern에 직접 진입 (domcontentloaded).",
+    "2. list_item_selector를 명시적으로 대기 (XHR 렌더 완료 신호 겸 0건 판정).",
+    "3. a.link_cont의 href를 수집 → link_href_pattern 필터 → 중복 제거 → 상위 5건.",
+    "4. 각 게시글 방문 후 noise_selectors 제거 → content_selector → content_fallback_selectors 순차(첫 매치 채택) 추출.",
+    "5. 0건이면 검색어를 띄어쓰기 뒤에서부터 한 토큰씩 떼며 재검색 (max_query_drops/min_query_tokens 한도)."
+  ],
+  "list_item_selector": ".list_tistory_top a.link_cont",
+  "link_selector": "",
+  "link_href_pattern": "^https?://(?!(?:www|notice)\\.tistory\\.com)[^/]+/(?:\\d+(?:$|[?#/])|entry/.+)",
+  "title_selector": "strong.tit_cont",
+  "summary_selector": "p.desc_g",
+  "date_selector": ".wrap_info .txt_g",
+  "blog_name_selector": "a.link_blog .txt_g",
+  "empty_state_selector": ".empty_area",
+  "content_selector": ".contents_style",
+  "content_fallback_selectors": [
+    ".tt_article_useless_p_margin",
+    "[itemprop=articleBody]",
+    ".entry-content",
+    ".article-view",
+    ".article_view",
+    "#article",
+    ".area_view"
+  ],
+  "noise_selectors": [
+    "ins.adsbygoogle",
+    ".adsbygoogle",
+    ".revenue_unit_wrap",
+    ".revenue_unit_item",
+    ".container_postbtn",
+    ".another_category",
+    ".box_daumview",
+    ".tt_footer",
+    ".article_footer",
+    "iframe",
+    "script",
+    "style"
+  ],
+  "min_query_tokens": 1,
+  "max_query_drops": 1,
+  "scroll_rounds": 0
+}

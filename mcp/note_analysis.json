@@ -1,0 +1,33 @@
+{
+  "site_name": "note",
+  "language": "ja",
+  "_schema_note": "2026-07 note.com 검색 페이지가 Tailwind 유틸리티 클래스 기반으로 리뉴얼되어 기존 m-largeNoteWrapper 계열 셀렉터가 무효화됨. 카드 컨테이너 클래스는 휘발성이라 'main 스코프 + href 패턴'으로 잡는다(flat 모드: list_item_selector가 곧 <a>). 기사 본문 페이지는 레거시 p-article 계열이 아직 유효.",
+  "search_url_pattern": "https://note.com/search?q={query}&context=note&mode=search&sort=popular",
+  "navigation_flow": [
+    "1. Navigate to the search URL directly with the query.",
+    "2. Wait for the search results to load (list_item_selector).",
+    "3. Extract article links (flat mode: list_item_selector already points at the <a> itself).",
+    "4. Filter hrefs by link_href_pattern, dedupe, then iterate through each link to extract full content."
+  ],
+  "list_item_selector": "main a[href*=\"/n/\"]",
+  "link_selector": "",
+  "link_href_pattern": "^https?://note\\.com/[^/]+/n/n[0-9a-z]+",
+  "title_selector": "main h3",
+  "content_selector": "article .p-article__content",
+  "content_fallback_selectors": [
+    ".note-common-styles__textnote-body",
+    "article"
+  ],
+  "noise_selectors": [
+    ".o-footer",
+    ".o-noteLikeV3",
+    ".o-noteContentHeader__actionFollow",
+    ".o-navbar",
+    ".m-aside",
+    ".o-noteAction",
+    ".m-recommendation",
+    ".a-button--circle",
+    ".p-article__author"
+  ],
+  "scroll_rounds": 3
+}
