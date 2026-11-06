@@ -71,7 +71,7 @@ validate.py      ★ 이 문서                            → crawl-validate, g
      ↓
 llm.py           통과한 글을 LLM으로 요약·분류         → crawl-result
      ↓
-repo.exportRegionToPlace()                            → 실서비스 place 테이블
+export.md (수동 SQL)                                  → 실서비스 place 테이블
 ```
 
 ### 2.1 설계 원칙 — "버림은 validate만 한다"

@@ -386,41 +386,5 @@ async def start_analyze(region: str, background_tasks: BackgroundTasks,
     return {"status": "started", "stage": "analyze", "region": region, "batch": batch}
 
 
-@app.post("/export/{region}")
-async def start_export(region: str):
-    """분석 완료된 crawl-result를 실서비스 place 테이블로 export(UPSERT)한다.
-
-    동기 실행(수십~수백 건, 빠름) — 결과를 즉시 반환해 front가 표시.
-    region.code가 없으면 repo가 status=error로 즉시 중단(부분 반영 없음).
-    """
-    result = repo.exportRegionToPlace(region)
-    if result.get("status") == "error":
-        logger.error(f"[export] 중단: {result.get('message')}")
-    else:
-        logger.info(f"[export] 완료 region={region}: exported={result.get('exported')}")
-    return result
-
-
-@app.get("/back-source/{region}/status")
-async def back_source_status(region: str):
-    """앱 생성(CREATED) place의 크롤 편입 현황(대시보드 조회 전용)."""
-    return repo.getBackSourceStatus(region)
-
-
-@app.post("/back-source/{region}")
-async def back_source_ingest(region: str):
-    """앱 생성(CREATED) place를 크롤 대상 source로 편입한다. region.code 없으면 중단.
-
-    앱이 만든 place(status=CREATED)를 crawl `source`(+back-source 마커)로 편입 → 이후
-    정상 파이프라인(source→google→…→export)이 돌면 export가 google_id UPSERT로 CRAWLED로 갱신.
-    """
-    result = repo.ingestBackSource(region)
-    if result.get("status") == "error":
-        logger.error(f"[back-source] 편입 중단: {result.get('message')}")
-    else:
-        logger.info(f"[back-source] 편입 완료 region={region}: {result.get('ingested')}건")
-    return result
-
-
 if __name__ == "__main__":
     uvicorn.run(app, host="0.0.0.0", port=PORT)

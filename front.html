@@ -177,32 +177,6 @@
         </div>
     </div>
 
-    <!-- ===== 5. Export (실서비스 place) ===== -->
-    <div class="section">
-        <h2>⑤ Export (crawl-result → 실서비스 place) · <span class="muted">crawl.py</span></h2>
-        <p class="muted" style="margin:4px 0 10px;">분석 완료분을 실서비스 <b>place</b> 테이블로 UPSERT(google_id 기준 덮어쓰기). <b>region.code 없으면 중단.</b></p>
-        <div class="controls">
-            <button id="btn-export" class="green">place로 export</button>
-        </div>
-        <div class="stat-label" id="export-result" style="margin-top:8px;">-</div>
-    </div>
-
-    <!-- ===== 6. Back Source (앱 생성 place 편입) ===== -->
-    <div class="section">
-        <h2>⑥ Back Source (앱 생성 place → 크롤 대상) · <span class="muted">crawl.py</span></h2>
-        <p class="muted" style="margin:4px 0 10px;">앱이 만든 <b>CREATED</b> place를 크롤 source로 편입 → ②크롤~⑤export 돌면 <b>CRAWLED</b>로 갱신.</p>
-        <div class="stats-grid" style="grid-template-columns: repeat(4, 1fr);">
-            <div class="stat"><div class="stat-label">CREATED</div><div id="bs-created" class="stat-value">-</div></div>
-            <div class="stat"><div class="stat-label">편입됨</div><div id="bs-ingested" class="stat-value">-</div></div>
-            <div class="stat"><div class="stat-label">대기</div><div id="bs-pending" class="stat-value">-</div></div>
-            <div class="stat"><div class="stat-label">CRAWLED</div><div id="bs-crawled" class="stat-value">-</div></div>
-        </div>
-        <div class="controls" style="margin-top:8px;">
-            <button id="btn-back-source" class="green">source로 편입</button>
-        </div>
-        <div class="stat-label" id="bs-result" style="margin-top:8px;">-</div>
-    </div>
-
     <div class="log-container" id="log"><div class="log-entry log-info">시스템 준비됨.</div></div>
 </div>
 
@@ -516,60 +490,6 @@
         } catch (e) { addLog(`[analyze] 시작 실패: ${e.message}`, 'error'); }
     });
 
-    // ---------- ⑤ Export (crawl.py → 실서비스 place) ----------
-    document.getElementById('btn-export').addEventListener('click', async () => {
-        const el = document.getElementById('export-result');
-        el.innerText = 'export 중…';
-        addLog(`[export] 시작 region=${getRegion()}`, 'info');
-        try {
-            const r = await fetch(`${API_CRAWL}/export/${getRegion()}`, { method: 'POST' });
-            const d = await r.json();
-            if (d.status === 'success') {
-                el.innerText = `완료: ${d.exported}건 (선택컬럼=${(d.optional_columns||[]).join(',')||'없음'}, place-open=${d.place_open})`;
-                addLog(`[export] 완료: ${d.exported}건 place 반영`, 'success');
-            } else {
-                el.innerText = `중단: ${d.message}`;
-                addLog(`[export] 중단: ${d.message}`, 'error');
-            }
-        } catch (e) {
-            el.innerText = `실패: ${e.message}`;
-            addLog(`[export] 실패: ${e.message}`, 'error');
-        }
-    });
-
-    // ---------- ⑥ Back Source (crawl.py → source 편입) ----------
-    async function refreshBackSource() {
-        try {
-            const r = await fetch(`${API_CRAWL}/back-source/${getRegion()}/status`);
-            const d = await r.json();
-            if (d && d.status === 'error') return;
-            document.getElementById('bs-created').innerText = (d.created_total ?? 0).toLocaleString();
-            document.getElementById('bs-ingested').innerText = (d.ingested ?? 0).toLocaleString();
-            document.getElementById('bs-pending').innerText = (d.pending ?? 0).toLocaleString();
-            document.getElementById('bs-crawled').innerText = (d.crawled_total ?? 0).toLocaleString();
-        } catch (e) { /* 대시보드 조회 실패는 무시 */ }
-    }
-    document.getElementById('btn-back-source').addEventListener('click', async () => {
-        const el = document.getElementById('bs-result');
-        el.innerText = '편입 중…';
-        addLog(`[back-source] 편입 시작 region=${getRegion()}`, 'info');
-        try {
-            const r = await fetch(`${API_CRAWL}/back-source/${getRegion()}`, { method: 'POST' });
-            const d = await r.json();
-            if (d.status === 'success') {
-                el.innerText = `편입 완료: ${d.ingested}건 (이후 ②크롤 → … → ⑤export 실행)`;
-                addLog(`[back-source] 편입 ${d.ingested}건`, 'success');
-                refreshBackSource();
-            } else {
-                el.innerText = `중단: ${d.message}`;
-                addLog(`[back-source] 중단: ${d.message}`, 'error');
-            }
-        } catch (e) {
-            el.innerText = `실패: ${e.message}`;
-            addLog(`[back-source] 실패: ${e.message}`, 'error');
-        }
-    });
-
     // ---------- 브라우저 GUI 제어 (crawl.py 프록시) ----------
     async function setGui(site, on) {
         addLog(`${site} GUI ${on ? 'ON' : 'OFF'} 전환 중… (브라우저 재시작)`, 'info');
@@ -583,7 +503,7 @@
     }
 
     // ---------- 공통 ----------
-    function refreshAll() { updateGoogleStatus(); refreshCrawl(); refreshBackSource(); }
+    function refreshAll() { updateGoogleStatus(); refreshCrawl(); }
     refreshAll();
 </script>
 </body>

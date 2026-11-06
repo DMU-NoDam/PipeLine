@@ -14,7 +14,7 @@ DB_CONFIG = {
     "port": int(os.getenv("DB_PORT", "3306")),
     "user": os.getenv("DB_USER", "root"),
     "password": os.getenv("DB_PASSWORD", "root"),
-    "database": os.getenv("DB_NAME", "NoDam"),
+    "database": os.getenv("DB_NAME", "NoDam_crawl"),
     "charset": "utf8mb4"
 }
 
@@ -266,13 +266,20 @@ def getCrawlStatus(region: str):
         """, (region,))
         verify_discarded = cursor.fetchone()[0]
 
-        # 분석 대기(ready) = 검증 통과(verified) & 미분석
+        # 분석 대기(ready) = 검증 통과(verified) & 미분석 & 미discard.
+        # 조건은 findReadyToAnalyze와 **같아야 한다** — 다르면 대시보드는 대기가 있다고
+        # 표시하는데 llm.py는 "done"을 반환한다. discard된 place도 google_review·site는
+        # 항상 verified=TRUE라 discard를 빼지 않으면 영원히 대기로 남는다.
         cursor.execute("""
             SELECT COUNT(*) FROM (
                 SELECT v.place_id
                 FROM `crawl-validate` v
                 LEFT JOIN `crawl-result` c ON v.place_id = c.source_id
-                WHERE v.region = %s AND v.verified = TRUE AND c.source_id IS NULL
+                LEFT JOIN `google` g ON g.id = v.place_id AND g.region = v.region
+                LEFT JOIN `google-discard` d ON d.google_id = g.google_id
+                WHERE v.region = %s AND v.verified = TRUE
+                  AND c.source_id IS NULL
+                  AND d.google_id IS NULL
                 GROUP BY v.place_id
             ) t
         """, (region,))
@@ -911,198 +918,6 @@ def recordScannedCell(region: str, center_lat: float, center_lng: float,
     except Error as e:
         logger.error(f"Error in recordScannedCell: {e}")
         return False
-    finally:
-        cursor.close()
-        conn.close()
-
-
-# --- 4. 실서비스 place로 export (crawl-result → place) ---
-
-# place 스키마에 있을 수도/없을 수도 있는(back 미수정 대비) 선택 컬럼 → 존재할 때만 채운다.
-_PLACE_OPTIONAL = ["name_en", "name_jp", "time", "score", "score_top3", "summary"]
-
-def _existingColumns(cursor, table: str, candidates: list) -> list:
-    """table에 실제 존재하는 컬럼만 candidates 순서대로 반환."""
-    if not candidates: return []
-    ph = ",".join(["%s"] * len(candidates))
-    cursor.execute(
-        f"""SELECT COLUMN_NAME FROM information_schema.COLUMNS
-            WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s AND COLUMN_NAME IN ({ph})""",
-        [table] + candidates)
-    have = {row["COLUMN_NAME"] for row in cursor.fetchall()}
-    return [c for c in candidates if c in have]
-
-def _tableExists(cursor, table: str) -> bool:
-    cursor.execute(
-        """SELECT 1 FROM information_schema.TABLES
-           WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s LIMIT 1""", (table,))
-    return cursor.fetchone() is not None
-
-def exportRegionToPlace(region: str):
-    """crawl-result(⋈ google)를 실서비스 `place`로 UPSERT(google_id 기준 덮어쓰기)한다.
-
-    - region(=back region.code) → place.region_id 해석. **없으면 중단**(status=error).
-    - name_en/name_jp/time/score/score_top3/summary, `place-open`은 스키마에 존재할 때만 채운다(back 미수정 대비).
-    - created_at/updated_at/is_deleted는 JPA @PrePersist를 우회하므로 쿼리에 직접 넣는다.
-    - place + place-open은 한 트랜잭션(실패 시 롤백).
-    반환: {"status": "success"|"error", "exported": n, ...}
-    """
-    logger.info(f"[exportRegionToPlace] region={region}")
-    conn = get_db_connection()
-    if not conn: return {"status": "error", "message": "DB 연결 실패"}
-    cursor = conn.cursor(dictionary=True)
-    try:
-        # region.code → region_id (없으면 중단: 사용자 크롤 책임, 조용히 skip 금지)
-        cursor.execute("SELECT id FROM `region` WHERE code = %s", (region,))
-        reg = cursor.fetchone()
-        if not reg:
-            return {"status": "error", "message": f"region code '{region}' 없음 — export 중단"}
-        region_id = reg["id"]
-
-        opt_cols = _existingColumns(cursor, "place", _PLACE_OPTIONAL)
-        has_status = bool(_existingColumns(cursor, "place", ["status"]))
-        has_open = _tableExists(cursor, "place-open")
-
-        # 대상: crawl-result(검증통과·미discard·분석완료) ⋈ google(원본 앵커)
-        cursor.execute("""
-            SELECT g.id AS google_pk, g.google_id, g.name_ko, g.name_en, g.name_jp,
-                   g.formattedAddress, g.google_lat, g.google_lon, g.score, g.score_top3,
-                   r.place_type, r.price_type, r.recommend_trip_theme_type,
-                   r.recommend_season_type, r.recommend_weather_type, r.time, r.summary
-            FROM `crawl-result` r
-            JOIN `google` g ON g.id = r.source_id AND g.region = r.region
-            WHERE r.region = %s
-        """, (region,))
-        rows = cursor.fetchall()
-
-        wcur = conn.cursor()
-        exported = 0
-        for row in rows:
-            # 필수/enum 컬럼 (place 현행 스키마)
-            base = {
-                "region_id": region_id,
-                "place_type": row["place_type"],
-                "google_id": row["google_id"],
-                "name": row["name_ko"],
-                "address": row["formattedAddress"],
-                "lon": row["google_lon"],
-                "lat": row["google_lat"],
-                "recommend_weather_type": row["recommend_weather_type"],
-                "recommend_trip_theme_type": row["recommend_trip_theme_type"],
-                "recommend_season_type": row["recommend_season_type"],
-                "price_type": row["price_type"],
-                "is_deleted": 0,
-            }
-            if has_status:
-                base["status"] = "CRAWLED"  # 크롤 export 보강 완료 (앱 lazy 생성=CREATED와 구분)
-            # 존재하는 선택 컬럼만 추가
-            for c in opt_cols:
-                base[c] = row[c]
-
-            cols = list(base.keys()) + ["created_at", "updated_at"]
-            value_ph = ["%s"] * len(base) + ["NOW(6)", "NOW(6)"]
-            # 갱신: google_id(키)·created_at 제외 전부 + updated_at
-            upd = [c for c in base.keys() if c != "google_id"]
-            set_clause = ", ".join(f"`{c}` = VALUES(`{c}`)" for c in upd) + ", `updated_at` = NOW(6)"
-            sql = (f"INSERT INTO `place` (" + ", ".join(f"`{c}`" for c in cols) + ") "
-                   f"VALUES (" + ", ".join(value_ph) + ") "
-                   f"ON DUPLICATE KEY UPDATE " + set_clause)
-            wcur.execute(sql, list(base.values()))
-
-            if has_open:
-                # 대체키라 UPSERT 불가 → place.id 확보 후 선삭제 + google-open 복사(재실행 idempotent)
-                wcur.execute("SELECT id FROM `place` WHERE google_id = %s", (row["google_id"],))
-                pid = wcur.fetchone()[0]
-                wcur.execute("DELETE FROM `place-open` WHERE place_id = %s", (pid,))
-                wcur.execute("""
-                    INSERT INTO `place-open` (place_id, day, `open`, `close`)
-                    SELECT %s, day, `open`, `close` FROM `google-open` WHERE place_id = %s
-                """, (pid, row["google_pk"]))
-            exported += 1
-
-        conn.commit()
-        wcur.close()
-        logger.info(f"[exportRegionToPlace] region={region} region_id={region_id} "
-                    f"exported={exported} opt_cols={opt_cols} place_open={has_open}")
-        return {"status": "success", "region": region, "region_id": region_id,
-                "exported": exported, "optional_columns": opt_cols, "place_open": has_open}
-    except Error as e:
-        conn.rollback()
-        logger.exception(f"Error in exportRegionToPlace (region={region}): {e}")
-        return {"status": "error", "message": str(e)}
-    finally:
-        cursor.close()
-        conn.close()
-
-
-# --- 5. back source (앱 생성 place → 크롤 대상 편입) ---
-
-def ingestBackSource(region: str):
-    """앱이 만든 place(status=CREATED)를 크롤 대상 `source`로 편입한다. (INSERT IGNORE, 멱등)
-
-    place.region_id → region.code(=region) 조인. source UNIQUE(region, google_id)로 중복 무시.
-    이후 정상 파이프라인(source→google→…→export)이 돌면 export가 google_id UPSERT로
-    그 place를 CRAWLED로 갱신한다. 반환: 새로 편입된 건수.
-    """
-    logger.info(f"[ingestBackSource] region={region}")
-    conn = get_db_connection()
-    if not conn: return {"status": "error", "message": "DB 연결 실패"}
-    cursor = conn.cursor()
-    try:
-        cursor.execute("SELECT id FROM `region` WHERE code = %s", (region,))
-        if not cursor.fetchone():
-            return {"status": "error", "message": f"region code '{region}' 없음 — 중단"}
-        # 1) source에 편입 (단일 source 유지, INSERT IGNORE로 UNIQUE(region,google_id) 중복 무시)
-        cursor.execute("""
-            INSERT IGNORE INTO `source` (region, google_id, name, lat, lon)
-            SELECT r.code, p.google_id, p.name, p.lat, p.lon
-            FROM `place` p
-            JOIN `region` r ON r.id = p.region_id
-            WHERE r.code = %s AND p.status = 'CREATED' AND p.is_deleted = 0
-        """, (region,))
-        n = cursor.rowcount
-        # 2) 그 source 행을 back-source로 마킹(출처=BACK). 이미 스캔 출처(google-source)여도 함께 등록됨.
-        cursor.execute("""
-            INSERT IGNORE INTO `back-source` (source_id)
-            SELECT s.id
-            FROM `source` s
-            JOIN `place` p ON p.google_id = s.google_id
-            JOIN `region` r ON r.id = p.region_id AND r.code = s.region
-            WHERE r.code = %s AND p.status = 'CREATED' AND p.is_deleted = 0
-        """, (region,))
-        conn.commit()
-        logger.info(f"[ingestBackSource] region={region} ingested={n}")
-        return {"status": "success", "region": region, "ingested": n}
-    except Error as e:
-        logger.exception(f"Error in ingestBackSource (region={region}): {e}")
-        return {"status": "error", "message": str(e)}
-    finally:
-        cursor.close()
-        conn.close()
-
-def getBackSourceStatus(region: str):
-    """back source 편입 현황: CREATED 총수/편입됨/대기, CRAWLED 총수."""
-    conn = get_db_connection()
-    if not conn: return {"status": "error", "message": "DB 연결 실패"}
-    cursor = conn.cursor(dictionary=True)
-    try:
-        cursor.execute("""
-            SELECT
-              SUM(p.status = 'CREATED')                                AS created_total,
-              SUM(p.status = 'CRAWLED')                                AS crawled_total,
-              SUM(p.status = 'CREATED' AND bs.source_id IS NOT NULL)   AS ingested,
-              SUM(p.status = 'CREATED' AND bs.source_id IS NULL)       AS pending
-            FROM `place` p
-            JOIN `region` r ON r.id = p.region_id
-            LEFT JOIN `source` s ON s.google_id = p.google_id AND s.region = r.code
-            LEFT JOIN `back-source` bs ON bs.source_id = s.id
-            WHERE r.code = %s AND p.is_deleted = 0
-        """, (region,))
-        row = cursor.fetchone() or {}
-        return {k: int(row.get(k) or 0) for k in ("created_total", "crawled_total", "ingested", "pending")}
-    except Error as e:
-        logger.error(f"Error in getBackSourceStatus: {e}")
-        return {"status": "error", "message": str(e)}
     finally:
         cursor.close()
         conn.close()

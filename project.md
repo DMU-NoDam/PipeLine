@@ -3,16 +3,15 @@
 ## 1. Goal
 Enrich existing `google` data by crawling blogs (Naver, Note 등) and official websites. All collected raw text is processed by an LLM to extract specific attributes (place type, weather, season, theme, price type, summary, duration) and stored in the `crawl-result` table.
 
-**파이프라인**: `google(적재) → crawl(수집) → validate(검증) → llm(분석) → export(실서비스 place 반영)`
+**파이프라인**: `google(적재) → crawl(수집) → validate(검증) → llm(분석)` → 이후 dump 로 back 에 수동 적재
 
 > **단계별 책임 경계 (중요)**
 > - `google.py` = **Google API 호출 + 응답 원본 적재까지**. 장소를 거르지 않고, 판정용 파생값도 만들지 않는다.
 > - 크롤 서비스 = **크롤 + 저장만**. 검증하지 않는다.
 > - `validate.py` = **버림·유명도 판정·검증 가중치 전부**. 임계는 튜닝 대상이라 한곳에 모은다.
 > - `llm.py` = 검증 통과분만 분석.
-> - `crawl.py POST /export/{region}` = **분석 완료분(`crawl-result`⋈`google`)을 실서비스 `place`로 UPSERT**.
->   region.code→region_id 해석(없으면 중단), google_id 기준 덮어쓰기, `status=CRAWLED`, place-open 반영.
->   place에 존재하는 컬럼만 동적으로 채운다(back 스키마 확장에 자동 대응). 상세 매핑은 `repo.exportRegionToPlace`.
+> - **back 적재 = 크롤 코드가 하지 않는다.** 스키마 분리(`NoDam_crawl` / `NoDam`) 이후 크롤은 back 테이블을 건드리지 않는다.
+>   분석 완료분을 `place` 로 UPSERT 하는 절차는 `export.md` 에 SQL 로 있고 수동으로 실행한다.
 >
 > 파생값(가중치·점수)을 적재 단계에 굳혀 저장하면 **튜닝할 때마다 전량 재적재**가 필요해진다.
 > 원본만 저장하고 파생은 소비 시점에 계산한다. 상세는 [validate.md](validate.md) 참고.
@@ -20,13 +19,13 @@ Enrich existing `google` data by crawling blogs (Naver, Note 등) and official w
 
 ## 2. Database Schema
 
-테이블은 **더 이상 지역별로 분리하지 않습니다.** 지역 구분은 각 테이블의 **`region` 컬럼**(back `region` 테이블의 code 문자열, 예: `'jp-tokyo'`)으로 합니다. back의 `region` 테이블이 `super_id`로 계층(관동 ⊃ 도쿄/요코하마…)을 이루므로, 테이블당 1지역이 아니라 **한 테이블에 여러 하위 지역을 `region` 컬럼으로 담습니다.** 물리 테이블명 일부가 하이픈을 사용하므로 쿼리 시 **백틱 필수**입니다. DB는 back과 동일한 `NoDam`을 씁니다.
+테이블은 **더 이상 지역별로 분리하지 않습니다.** 지역 구분은 각 테이블의 **`region` 컬럼**(back `NoDam.region` 테이블의 code 문자열, 예: `'jp-tokyo'`)으로 합니다. back의 `region` 테이블이 `super_id`로 계층(관동 ⊃ 도쿄/요코하마…)을 이루므로, 테이블당 1지역이 아니라 **한 테이블에 여러 하위 지역을 `region` 컬럼으로 담습니다.** 물리 테이블명 일부가 하이픈을 사용하므로 쿼리 시 **백틱 필수**입니다. DB는 크롤 전용 `NoDam_crawl`이며 back의 `NoDam`과 분리돼 있습니다.
 
 | 논리명 | 물리 테이블 | 역할 |
 | :--- | :--- | :--- |
 | source_place | `source` | 크롤링 대상 장소 후보 리스트 (장소명 + 좌표) |
 | google_source | `google-source` | source 출처 마커: nearby 격자 스캔 유입 (source_id FK) |
-| back_source | `back-source` | source 출처 마커: back 앱 place 유입 (source_id FK) |
+| back_source | `back-source` | source 출처 마커: back 앱 place 유입 (source_id FK). 자동 편입은 제거됨 — 수동 |
 | google_place | `google` | Google Places 응답 원본 (**크롤링 기준 테이블**) |
 | google_place_open | `google-open` | 요일별 영업시간 |
 | google_place_discard | `google-discard` | 검증에서 버린 대상 격리 (validate 전용) |
@@ -94,7 +93,7 @@ Enrich existing `google` data by crawling blogs (Naver, Note 등) and official w
 | `scanned_at` | 스캔 시각 | TIMESTAMP | DEFAULT NOW |
 
 
-> **DB 정합**: `nearby.py`도 **모든 DB 접근을 `repo.py` 경유**로 합니다(google.py 등 파이프라인과 동일). DB 접속 정보는 repo.py의 `DB_CONFIG`(스키마 `NoDam`)가 소유하고, seed 전용 함수 `loadScannedCenters` / `upsertSourcePlaces` / `recordScannedCell`를 호출해 `source`·`scanned_cells`를 다룹니다(지역은 `region` 컬럼). **테이블 생성은 하지 않습니다 — 모든 테이블은 이미 존재한다고 가정하며 생성은 `schema.sql`이 일괄 처리합니다.** 격자·API 호출부만 독립(`requests`/`shapely` 의존)입니다. 실제 실행 시 `API_KEY`와 `GEOJSON_PATH`, `REGION`만 채우면 됩니다.
+> **DB 정합**: `nearby.py`도 **모든 DB 접근을 `repo.py` 경유**로 합니다(google.py 등 파이프라인과 동일). DB 접속 정보는 repo.py의 `DB_CONFIG`(스키마 `NoDam_crawl`)가 소유하고, seed 전용 함수 `loadScannedCenters` / `upsertSourcePlaces` / `recordScannedCell`를 호출해 `source`·`scanned_cells`를 다룹니다(지역은 `region` 컬럼). **테이블 생성은 하지 않습니다 — 모든 테이블은 이미 존재한다고 가정하며 생성은 `schema.sql`이 일괄 처리합니다.** 격자·API 호출부만 독립(`requests`/`shapely` 의존)입니다. 실제 실행 시 `API_KEY`와 `GEOJSON_PATH`, `REGION`만 채우면 됩니다.
 
 ### [Input] `google`
 크롤링 대상이 되는 기준 테이블입니다. **`source` 후보를 Google Places API로 조회하여 채웁니다.** PK는 자체 발급 `id`입니다. 후보 원본과는 `from_id`(→ `source.id`)로 연결하며, **이 연결의 존재 여부가 곧 해당 후보의 처리 완료 표시**입니다.
@@ -255,7 +254,7 @@ LLM 분석이 완료된 최종 데이터를 저장하는 완성 테이블입니�
 
 **크롤링으로 얻어내야 하는 7개 항목** (= LLM 추출 대상)
 
-값은 **실서비스 place enum과 동일하게 대문자로 저장**합니다(LLM이 직접 대문자로 출력 → export 시 그대로 복사).
+값은 **실서비스 place enum과 동일하게 대문자로 저장**합니다(LLM이 직접 대문자로 출력 → back 적재 시 그대로 복사).
 
 | 필드 | 값 |
 | :--- | :--- |
@@ -321,7 +320,7 @@ Google 적재 단계에서 후보(`source`)에 대한 판단 결과를 기록합
 
 #### MySQL DDL
 > **DDL은 [`schema.sql`](schema.sql) 하나만 봅니다.** 이 문서에는 중복해서 적지 않습니다.
-> 지역은 테이블명이 아니라 `region` 컬럼으로 구분하며, DB는 `NoDam`입니다.
+> 지역은 테이블명이 아니라 `region` 컬럼으로 구분하며, DB는 `NoDam_crawl`입니다.
 
 
 ---

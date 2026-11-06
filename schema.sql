@@ -1,4 +1,6 @@
-USE NoDam;
+CREATE DATABASE IF NOT EXISTS `NoDam_crawl`
+  DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
+USE NoDam_crawl;
 
 -- ---------------------------------------------------------------------
 -- 0. crawl-site : 크롤링 서비스 마스터 (정적, 지역 무관 → region 컬럼 없음 / 1회만)
@@ -35,7 +37,8 @@ CREATE TABLE IF NOT EXISTS `source` (
 --    source는 단일 테이블로 전 데이터·id·UNIQUE(region,google_id)를 그대로 유지한다(findNextSource/from_id 무영향).
 --    출처 구분은 이 마커 테이블 멤버십으로 한다:
 --      - google-source : nearby.py 격자 스캔에서 유입된 source
---      - back-source   : 앱(back)이 만든 place에서 유입된 source (backSource.py)
+--      - back-source   : 앱(back)이 만든 place에서 유입된 source
+--                        스키마 분리 후 자동 편입(ingestBackSource)은 제거됨 → 수동 등록
 --    한 source가 양쪽 출처면 두 마커를 모두 가질 수 있다(중복 데이터 추적 용이).
 -- ---------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS `google-source` (
