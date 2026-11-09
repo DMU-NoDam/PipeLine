@@ -286,3 +286,109 @@ AI에게 브라우저를 맡기지 않는다. 코드가 후보를 모아 보내�
 
 ---
 
+## 10. 출력과 저장
+
+### raw_data 형식
+
+```
+=== META ===
+title: ...
+description: ...
+og:title: ...
+=== https://example.jp/ ===
+<main 본문 텍스트>
+=== https://example.jp/concept ===
+<sub 본문 텍스트>
+=== https://example.jp/menu ===
+<sub 본문 텍스트>
+```
+
+- 페이지 하나당 최대 `SITE_MAX_PAGE_CHARS`, 전체 최대 `SITE_MAX_TOTAL_CHARS`. 넘으면 뒤에서 자른다. `llm.py` 입력 길이가 늘어나는 것을 막기 위해서다.
+- 같은 줄이 여러 페이지에 반복되면(공통 문구) 처음 한 번만 남긴다.
+- 같은 페이지 안에서는 **30자 이상 긴 줄**의 반복만 뺀다 (플랜마다 붙는 예약 규정 등). 짧은 반복(가격·시간)은 항목마다 의미가 있어 둔다.
+
+### status 판정
+
+| 결과 | status | raw_data |
+|---|---|---|
+| URL 없음 | `skipped` (DB에는 false) | `No URL` |
+| `error_page` | `fail` | `STATUS: FAIL - error_page (HTTP 404)` |
+| main+sub 본문 합계가 `SITE_MIN_CHARS` 미만 | `fail` | `STATUS: FAIL - {reason} (len=...)` |
+| 그 외 | `success` | 위 형식의 텍스트 |
+
+- 타임아웃이나 예외: `retry`(총 시도 횟수) 안에서 1~3단계 전체를 다시 시도한다. 마지막까지 실패하면 `STATUS: FAIL - exception: ...`.
+- 실패 문자열은 기존 규칙(`STATUS: FAIL` 접두사)을 유지한다.
+- 실패하면 크롤한 본문은 저장되지 않는다. 본문이 짧은 정상 페이지(편의점 지점, 공항 시설 등)도 `SITE_MIN_CHARS` 미만이면 실패로 처리된다 (§15).
+
+---
+
+## 11. API 계약
+
+기존 크롤 서비스 공통 계약을 유지한다 (`project.md` "크롤링 서비스 공통 계약").
+
+| 엔드포인트 | 변경 |
+|---|---|
+| `POST /?region=&retry=` | 출력에 `reason`, `ai_calls`, `pages`(main+sub 개수) 필드 추가. 나머지는 그대로. 장소 이름(`displayName`)을 AI 프롬프트에 넘긴다 |
+| `POST /restart?gui=` | 브라우저를 GUI/headless로 다시 띄운다. AI 지침 재로드는 없어짐 |
+| `GET /status` | `gui_mode` 유지. `instruction_len` 대신 `ai_enabled`, `browser_up` |
+| `POST /gui-open` | 제거한다 (AI 에이전트 디버그용이었음). 필요하면 `/restart?gui=true` 후 `POST /` 사용 |
+| `POST /debug?url=&name=` (신규) | DB 저장 없이 URL 1개를 처리하고 raw_data, reason, 후보 목록, AI 응답을 반환 (튜닝용). `name`은 장소 이름(선택) |
+
+---
+
+## 12. 설정값 (.env)
+
+**아래 값은 모두 시작값이다. 실데이터로 측정한 뒤 조정한다.** 샘플 몇 건을 보고 바꾸지 않는다.
+
+| 키 | 시작값 | 용도 |
+|---|---|---|
+| `SITE_GOTO_TIMEOUT` | 20000 (ms) | 페이지 로드 타임아웃 |
+| `SITE_IDLE_WAIT` | 5000 (ms) | networkidle 최대 대기 |
+| `SITE_MAX_SUBPAGES` | 10 | sub 페이지 최대 개수 |
+| `SITE_MIN_CHARS` | 300 | 최종 성공 판정 최소 길이 (보조) |
+| `SITE_MAX_PAGE_CHARS` | 15000 | 페이지당 최대 길이 |
+| `SITE_MAX_TOTAL_CHARS` | 40000 | 전체 최대 길이 |
+| `SITE_OVERLAY_COVER` | 0.3 | 오버레이로 볼 화면 면적 비율 |
+| `SITE_OVERLAY_ZINDEX` | 999 | 오버레이로 볼 z-index |
+| `SITE_EXTERNAL_LINK_RATIO` | 0.7 | 광고 블록으로 볼 외부 링크 비율 |
+| `SITE_HIDDEN_TEXT_RATIO` | 0.2 | innerText / textContent 이 값 미만이면 숨겨진 본문 |
+| `SITE_MIN_BODY_CHILDREN` | 3 | not_rendered로 볼 body 직속 요소 수 |
+| `SITE_AI_ENABLED` | true | AI 개입 on/off |
+| `SITE_AI_MODEL` | (빈 값) | AI 개입용 모델. 빈 값이면 llm_cli 기본 |
+| `SITE_AI_MAX_CALLS` | 3 | 1건당 AI 호출 상한 (sub 선택 1 + 예외 처리) |
+| `SITE_AI_MAX_CANDIDATES` | 150 | AI에 보낼 후보 수 상한 (sub는 링크 목록 전체를 보내므로 넉넉히) |
+| `SITE_AI_TIMEOUT` | 120 (초) | AI 1회 호출 타임아웃 |
+
+키워드 목록(`SITE_SUB_KW`, `SITE_NOISE_KW`, 동의 버튼 정규식, 광고 도메인)은 코드 상수로 둔다.
+
+---
+
+## 13. 다른 파일에 주는 영향
+
+| 파일 | 변경 |
+|---|---|
+| `siteService.py` | 위 설계대로 다시 작성. `SiteLLMManager` 제거 |
+| `site.md` | 이 문서. **더 이상 AI 프롬프트로 읽지 않는다** |
+| `llm_cli.py` | `run`·`run_async`에 호출별 `model` 인자 추가 (claude만 적용, 다른 프로바이더는 무시) |
+| `llm.py` | 프롬프트에 한 줄 추가: "site 텍스트에는 채용·공지·광고가 섞일 수 있으니 장소 속성 판단에 쓰지 말 것" |
+| `validate.py` | `crawl-data.status`가 FALSE인 행(크롤 실패)은 내용을 보지 않고 미통과로 기록. 실패 문자열이 `has_content()`를 통과해 conf 100으로 llm까지 가던 문제 수정 |
+| `crawl.py` | site 호출 타임아웃 15분(다른 서비스는 600초 그대로). 로그에 `reason`, `ai_calls`, `pages` 추가 |
+| `mcp/mcp-playwright.py` | site에서는 쓰지 않음. 다른 곳에서 쓰는지 확인한 뒤 정리 |
+| `requirements.txt` | 변경 없음 (playwright 이미 포함) |
+| `project.md` | siteService 설명과 계약(출력 필드 추가) 갱신 |
+
+---
+
+## 14. 검증 계획
+
+1. 이미 site 크롤 결과가 있는 장소 20~30건을 고른다. 체인점, 구형(frameset), SPA, 쿠키 배너가 있는 사이트를 섞는다.
+2. 새 방식으로 돌리면서 건별로 기록한다: `reason`, `ai_calls`, `pages`, 소요 시간, 길이.
+3. 확인할 것
+   - reason별 빈도, 오탐(정상 사이트를 overlay/not_rendered로 판정한 경우)
+   - AI 호출 비율, 건당 평균 소요 시간
+   - 기존 AI 결과와 새 결과의 텍스트 비교 (빠진 정보, 섞인 노이즈)
+   - 같은 장소를 `llm.py`로 분석했을 때 결과(가격·테마·계절)가 달라지는지
+4. 측정 결과로 §12의 임계값과 키워드 목록을 조정한다.
+
+---
+
