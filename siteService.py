@@ -616,3 +616,161 @@ class _Run:
         return AI_ENABLED and self.ai_calls < AI_MAX_CALLS
 
 
+# --- 6. 크롤러 ---
+async def _route(route):
+    req = route.request
+    url = req.url
+    if (req.resource_type in BLOCK_RESOURCE_TYPES or BLOCK_EXT.search(url)
+            or any(h in url for h in AD_HOSTS)):
+        await route.abort()
+    else:
+        await route.continue_()
+
+
+async def _eval(frame, script: str, arg=None):
+    """evaluate 실패(네비게이션으로 컨텍스트 파괴 등)는 None. 판정 재료가 빠질 뿐 건을 죽이지 않는다."""
+    try:
+        return await (frame.evaluate(script, arg) if arg is not None else frame.evaluate(script))
+    except Exception as e:
+        logger.debug(f"[eval] {type(e).__name__}: {e}")
+        return None
+
+
+class SiteCrawler:
+    def __init__(self, gui: bool = False):
+        self.gui = gui
+        self.pw = None
+        self.browser = None
+
+    # 브라우저는 1개를 띄워 두고 재사용, 장소마다 context만 새로 만든다.
+    async def start(self):
+        if not self.pw:
+            self.pw = await async_playwright().start()
+        if self.browser:
+            try:
+                await self.browser.close()
+            except Exception:
+                pass
+        self.browser = await self.pw.chromium.launch(headless=not self.gui)
+        if self.gui:
+            # launch()는 창을 만들지 않고, 크롤 context는 건마다 닫힌다 → 대기 중엔 창이 안 보인다.
+            # GUI 모드에선 대기용 창을 하나 띄워 둔다 (browser.close() 때 같이 닫힘).
+            idle = await (await self.browser.new_context()).new_page()
+            await idle.set_content("<title>siteService</title><p>siteService GUI 대기 중 — 크롤 시 새 창이 열립니다.</p>")
+        logger.info(f"[Browser] launched (GUI={self.gui}, headless={not self.gui})")
+
+    async def stop(self):
+        try:
+            if self.browser:
+                await self.browser.close()
+            if self.pw:
+                await self.pw.stop()
+        except Exception:
+            pass
+        self.browser = self.pw = None
+
+    def browser_up(self) -> bool:
+        return bool(self.browser and self.browser.is_connected())
+
+    async def _ensure_browser(self):
+        if not self.browser_up():
+            await self.start()
+
+    # --- 단계 1: 로드 ---
+    async def _settle(self, page):
+        try:
+            await page.wait_for_load_state("domcontentloaded", timeout=GOTO_TIMEOUT)
+        except Exception:
+            pass
+        try:
+            await page.wait_for_load_state("networkidle", timeout=IDLE_WAIT)
+        except Exception:
+            pass  # networkidle은 시간이 넘어도 진행
+
+    async def _scroll(self, frame):
+        """지연 로딩 유도: 2~3회 나눠 끝까지 → 맨 위로."""
+        for _ in range(3):
+            if await _eval(frame, SCROLL_JS) is None and frame.is_detached():
+                return
+            await asyncio.sleep(0.3)
+        await _eval(frame, SCROLL_TOP_JS)
+
+    @staticmethod
+    def _targets(page, diag: dict) -> list:
+        """frameset이면 같은 사이트의 frame들, 아니면 main frame 하나."""
+        if not diag.get("frameset"):
+            return [page.main_frame]
+        hosts = {_host(page.url)}
+        return [f for f in page.frames
+                if f is not page.main_frame and f.url.startswith("http") and _host(f.url) in hosts]
+
+    # --- 단계 2: 팝업·광고 ---
+    async def _dismiss(self, page, frame):
+        for sel in CMP_SELECTORS:                                   # ① 알려진 동의 배너
+            try:
+                loc = frame.locator(sel).first
+                if await loc.is_visible():
+                    await loc.click(timeout=500)
+            except Exception:
+                pass
+        n = await _eval(frame, CONSENT_JS, {"re": CONSENT_RE, "minChars": MIN_CHARS, "max": 3}) or 0
+        for i in range(n):                                          # ② 텍스트로 찾은 버튼
+            try:
+                await frame.click(f'[data-nodam-btn="{i}"]', timeout=500)
+            except Exception:
+                pass
+        if n:
+            await self._settle(page)
+        await _eval(frame, OVERLAY_JS, {"cover": OVERLAY_COVER, "zindex": OVERLAY_ZINDEX})   # ③ 강제 제거
+
+    async def _prepare(self, page, hops: int = 0):
+        """현재 페이지 기준: meta refresh 추적 → 링크 수집(정리 전) → 2단계 → 판정 재료.
+
+        링크는 ③보다 먼저 모은다 — 고정 헤더(fixed)의 메뉴 링크가 ③에서 지워지기 때문.
+        """
+        await self._settle(page)
+        diag = await _eval(page.main_frame, DIAG_JS) or {}
+        refresh = diag.get("refresh")
+        if refresh and hops < 2 and _link_key(refresh) != _link_key(page.url):
+            logger.info(f"[site] meta refresh → {refresh}")
+            await page.goto(refresh, wait_until="domcontentloaded", timeout=GOTO_TIMEOUT)
+            return await self._prepare(page, hops + 1)
+        targets = self._targets(page, diag)
+        links = []
+        for t in targets:
+            await self._scroll(t)
+            links += await _eval(t, LINKS_JS) or []
+        for t in targets:
+            await self._dismiss(page, t)
+        if not diag.get("frameset"):
+            diag = await _eval(page.main_frame, DIAG_JS) or diag   # ③ 이후 재측정
+        return targets, links, diag
+
+    # --- 단계 3: 정리·추출 ---
+    async def _extract(self, targets: list):
+        """→ (meta, text). frameset은 frame들을 main 본문 하나로 합친다.
+        JSON-LD는 넣지 않는다 — 실측에서 대부분 WebSite·Breadcrumb 같은 사이트 구조 정보였다."""
+        opt = {"noiseI": NOISE_KW_I, "noiseCS": NOISE_KW_CS, "adToken": AD_TOKEN,
+               "extRatio": EXTERNAL_LINK_RATIO, "dropTags": DROP_TAGS}
+        meta, texts = {}, []
+        for t in targets:
+            r = await _eval(t, EXTRACT_JS, opt)
+            if not r:
+                continue
+            if not meta.get("title"):
+                meta = r.get("meta") or {}
+            if r.get("text"):
+                texts.append(r["text"])
+        return meta, "\n".join(texts)
+
+    async def _open_extract(self, page, url: str) -> Optional[str]:
+        """sub 페이지: 1→2→3. sub에서 sub는 뽑지 않는다(링크는 버림)."""
+        resp = await page.goto(url, wait_until="domcontentloaded", timeout=GOTO_TIMEOUT)
+        if resp and resp.status >= 400:
+            logger.info(f"[site] sub skip (HTTP {resp.status}): {url}")
+            return None
+        targets, _, _ = await self._prepare(page)
+        _, text = await self._extract(targets)
+        return text
+
+    # --- AI ---
