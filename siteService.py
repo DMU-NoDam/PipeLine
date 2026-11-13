@@ -551,3 +551,68 @@ def classify(status: Optional[int], diag: dict) -> str:
     return "ok"
 
 
+# --- 5. AI: 후보를 주고 번호를 고르게 한다 (site.md §9) ---
+AI_PROMPT = """너는 웹페이지 조작 보조다. 아래는 일본/영어 웹사이트에서 클릭할 수 있는 요소 목록이다.
+상황: {situation}
+목표: {goal}
+답은 JSON 한 줄만 출력한다. 설명 금지. 형식: {fmt}
+
+장소: {name}
+사이트: {url}
+페이지 제목: {title}
+후보:
+{cands}
+"""
+
+AI_TASKS = {
+    "overlay": ("팝업이나 동의 창이 본문을 가리고 있다.",
+                "창을 닫거나 동의해서 본문이 보이게 할 요소 1개를 고른다. 없으면 null.",
+                '{"click": 0} 또는 {"click": null}'),
+    "not_rendered": ("본문이 나오지 않는다 (스플래시, 연령 확인, 언어 선택 등).",
+                     "본문으로 들어가는 요소 1개를 고른다. 언어 선택이면 일본어. 없으면 null.",
+                     '{"click": 3} 또는 {"click": null}'),
+    "sub": ("이 장소 공식 사이트의 첫 화면이다. 장소 정보를 더 모으려고 열어 볼 하위 페이지를 고른다.",
+            f"이 장소를 설명하는 페이지(소개·콘셉트·메뉴·요금·객실·시설·서비스·체험·이용 안내·접근·영업시간)를 "
+            f"중요한 순서로 최대 {MAX_SUBPAGES}개 고른다. "
+            "고르지 말 것: 공지·뉴스·보도자료·채용·회사 정보, 예약·로그인·회원, 다른 지점·다른 장소, "
+            "다른 언어 버전, 같은 페이지의 탭·지도·경로 전환. 해당하는 것이 없으면 빈 배열.",
+            '{"click": [2, 5]} 또는 {"click": []}'),
+}
+
+
+def parse_click(text: str, n: int, limit: int) -> Optional[list]:
+    """AI 응답 → 후보 번호 리스트. 응답 형식이 깨지면 None(= AI 실패), 범위 밖 번호는 버린다."""
+    m = re.search(r"\{.*?\}", text or "", re.S)
+    if not m:
+        return None
+    try:
+        v = json.loads(m.group(0)).get("click")
+    except (ValueError, AttributeError):
+        return None
+    out = []
+    for x in (v if isinstance(v, list) else [v]):
+        if isinstance(x, int) and not isinstance(x, bool) and 0 <= x < n and x not in out:
+            out.append(x)
+    return out[:limit]
+
+
+@dataclass
+class CrawlResult:
+    ok: bool
+    raw: str
+    reason: str = "ok"
+    ai_calls: int = 0
+    pages: int = 0
+    trace: list = field(default_factory=list)   # /debug용: 판정·후보·AI 응답
+
+
+@dataclass
+class _Run:
+    """1회 크롤 동안의 상태."""
+    ai_calls: int = 0
+    trace: list = field(default_factory=list)
+
+    def can_ask(self) -> bool:
+        return AI_ENABLED and self.ai_calls < AI_MAX_CALLS
+
+
