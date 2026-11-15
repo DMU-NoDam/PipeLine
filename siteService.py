@@ -985,3 +985,109 @@ def compose(meta: dict, pages: list):
     return raw, body_len, len(parts)
 
 
+# --- 7. FastAPI App Setup ---
+service = SiteCrawler(gui=False)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    if AI_ENABLED:
+        llm_cli.check()  # AI 개입용 CLI가 PATH에 있는지 기동 시 1회 확인
+    try:
+        await service.start()
+    except Exception as e:
+        logger.error(f"[Startup] 브라우저 실행 실패: {e}")
+    yield
+    await service.stop()
+
+
+app = FastAPI(title="Site Crawling Service", lifespan=lifespan)
+
+
+async def _crawl_with_retry(url: str, retry: int, name: str = "") -> CrawlResult:
+    """예외(타임아웃·브라우저 오류)일 때만 retry 횟수 안에서 다시 시도한다."""
+    attempts = max(1, retry)
+    for attempt in range(1, attempts + 1):
+        start = time.time()
+        try:
+            r = await service.crawl(url, name)
+            logger.info(f"[site] {'success' if r.ok else 'fail'} reason={r.reason} ai={r.ai_calls} "
+                        f"pages={r.pages} len={len(r.raw)} ({time.time() - start:.1f}s) {url}")
+            return r
+        except Exception as e:
+            logger.error(f"[site] exception {attempt}/{attempts} ({time.time() - start:.1f}s) {url}: {type(e).__name__}: {e}")
+            if attempt == attempts:
+                return CrawlResult(False, f"STATUS: FAIL - exception: {type(e).__name__}: {e}"[:1000], "exception")
+    raise AssertionError("unreachable")
+
+
+@app.post("/")
+async def crawl_one(region: str = DEFAULT_REGION, retry: int = DEFAULT_RETRY):
+    """다음 대상을 찾아 1건 크롤링합니다. (통일 계약)
+
+    입력: region, retry(총 시도 횟수)
+    출력: {status: done|success|fail|skipped, place_id, site_name, display_name, length, reason, ai_calls, pages}
+    URL 없으면 skipped(fail 기록).
+    """
+    place = repo.findNextPlace(region, SOURCE_NAME)  # site=이름 미사용(webSiteUri). 언어는 crawl-site.lang
+
+    if not place:
+        logger.info(f"[Task] No more places to crawl in {region}")
+        return {"status": "done", "message": "No more places"}
+
+    place_id = place['id']
+    display_name = place['displayName']
+    url = place.get('webSiteUri')
+
+    if not url or url.lower() == 'none' or url == '':
+        logger.info(f"[Task] Skipping place_id {place_id} (No URL)")
+        repo.saveCrawlData(region, place_id, SOURCE_NAME, False, "No URL")
+        return {"status": "skipped", "place_id": place_id, "site_name": SOURCE_NAME,
+                "display_name": display_name, "length": 0}
+
+    r = await _crawl_with_retry(url, retry, display_name or "")
+    repo.saveCrawlData(region, place_id, SOURCE_NAME, r.ok, r.raw or "")
+
+    return {"status": "success" if r.ok else "fail", "place_id": place_id,
+            "site_name": SOURCE_NAME, "display_name": display_name, "length": len(r.raw or ""),
+            "reason": r.reason, "ai_calls": r.ai_calls, "pages": r.pages}
+
+
+@app.post("/debug")
+async def debug_one(url: str, retry: int = 1, name: str = ""):
+    """DB 저장 없이 URL 1개 처리 → raw_data·reason·판정 재료·AI 후보/응답 반환 (튜닝용)."""
+    r = await _crawl_with_retry(url, retry, name)
+    return {"ok": r.ok, "reason": r.reason, "ai_calls": r.ai_calls, "pages": r.pages,
+            "length": len(r.raw), "raw": r.raw, "trace": r.trace}
+
+
+@app.post("/restart")
+async def restart_browser(gui: bool = None):
+    """브라우저를 GUI/headless로 다시 띄웁니다. (crawl.py /gui/{site_name} 프록시가 호출)"""
+    if gui is not None:
+        service.gui = gui
+    logger.info(f"[Control] Restarting browser. GUI Mode: {service.gui}")
+    await service.start()
+    return {"message": "Browser restarted", "gui": service.gui}
+
+
+@app.get("/status")
+def get_status():
+    return {
+        "service": "site-service",
+        "port": SITE_SERVICE_PORT,
+        "gui_mode": service.gui,
+        "ai_enabled": AI_ENABLED,
+        "browser_up": service.browser_up(),
+    }
+
+
+# --- 8. Main Entry Point ---
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Site Crawling Service (Playwright)")
+    parser.add_argument("--gui", action="store_true", help="Show browser GUI (Playwright)")
+    args = parser.parse_args()
+
+    service.gui = args.gui
+    logger.info(f"Starting SiteService on port {SITE_SERVICE_PORT}...")
+    uvicorn.run(app, host="0.0.0.0", port=SITE_SERVICE_PORT)
