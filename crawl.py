@@ -73,7 +73,9 @@ async def _drain_service(client: httpx.AsyncClient, site_name: str, url: str,
     cap = limit if limit is not None else MAX_ITER
     for _ in range(cap):
         try:
-            r = await client.post(url, params={"region": region, "retry": retry})
+            # site는 페이지 로드·하위 페이지·AI 개입·재시도가 겹치는 최악 경우까지 덮도록 15분
+            r = await client.post(url, params={"region": region, "retry": retry},
+                                  timeout=900.0 if site_name == "site" else SERVICE_TIMEOUT)
         except Exception as e:
             logger.error(f"[{site_name}] 호출 실패(네트워크): {e}")
             break
@@ -97,7 +99,9 @@ async def _drain_service(client: httpx.AsyncClient, site_name: str, url: str,
 
         if status in counts:
             counts[status] += 1
-        logger.info(f"[{site_name}] {status} (place_id={d.get('place_id')}) "
+        # site는 판정·AI 사용량을 함께 남긴다 (필드가 없는 서비스는 빈 문자열)
+        extra = " ".join(f"{k}={d[k]}" for k in ("reason", "ai_calls", "pages") if k in d)
+        logger.info(f"[{site_name}] {status} (place_id={d.get('place_id')}) {extra} "
                     f"[s{counts['success']}/f{counts['fail']}/sk{counts['skipped']}]")
 
     return counts
