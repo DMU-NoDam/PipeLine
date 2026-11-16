@@ -197,6 +197,17 @@ CREATE TABLE IF NOT EXISTS `google-user` (
     PRIMARY KEY (id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+-- Place ID 만료: Place Details가 404 + "no longer valid"로 응답한 후보 (사람 판단이 아니라 자동 기록)
+-- findNextSource가 제외한다. 이후 셀 재스캔으로 새 ID를 받는 근거 목록 (scan-todo.md)
+CREATE TABLE IF NOT EXISTS `google-expired` (
+    id          BIGINT NOT NULL,                  -- source.id
+    region      VARCHAR(50) NOT NULL,
+    google_id   VARCHAR(255),                     -- 만료된 Place ID
+    message     VARCHAR(500),                     -- 응답 본문 error.message
+    expired_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 -- ---------------------------------------------------------------------
 -- 7. scanned_cells : nearby.py 격자 스캔 재개 기록 (seed(nearby.py) 실행 시 사용)
 --    repo.py는 더 이상 자동 생성하지 않음 → 이 스크립트로 반드시 생성해 둬야 함
