@@ -557,7 +557,7 @@ def saveValidateResult(region: str, place_id: int, site_name: str, verified: boo
 # --- 3. Google 적재 서비스용 (Google Place Populating) ---
 
 def findNextSource(region: str):
-    """아직 Google 적재/스킵/사용자판단 되지 않은 source 후보 1건을 반환합니다.
+    """아직 Google 적재/스킵/사용자판단/만료 되지 않은 source 후보 1건을 반환합니다.
 
     완료 여부는 별도 status 없이 google.from_id 존재로 판단합니다.
     """
@@ -577,8 +577,9 @@ def findNextSource(region: str):
             LEFT JOIN `google` g ON s.id = g.from_id
             LEFT JOIN `google-skip` k ON s.id = k.id
             LEFT JOIN `google-user` u ON s.id = u.id
+            LEFT JOIN `google-expired` e ON s.id = e.id
             WHERE s.region = %s
-              AND g.from_id IS NULL AND k.id IS NULL AND u.id IS NULL
+              AND g.from_id IS NULL AND k.id IS NULL AND u.id IS NULL AND e.id IS NULL
               AND (
                     s.google_id IS NOT NULL
                  OR (s.lat IS NOT NULL AND s.lon IS NOT NULL)
@@ -714,6 +715,27 @@ def saveSourceSkip(region: str, source_id: int):
         cursor.close()
         conn.close()
 
+def saveSourceExpired(region: str, source_id: int, google_id: str, message: str):
+    """Place ID가 만료된 후보를 google-expired에 등록합니다. (findNextSource가 제외)"""
+    logger.info(f"[saveSourceExpired] region: {region}, source_id: {source_id}, google_id: {google_id}")
+    conn = get_db_connection()
+    if not conn: return False
+
+    cursor = conn.cursor()
+    try:
+        cursor.execute(
+            "INSERT INTO `google-expired` (id, region, google_id, message) VALUES (%s, %s, %s, %s)",
+            (source_id, region, google_id, (message or "")[:500]),
+        )
+        conn.commit()
+        return True
+    except Error as e:
+        logger.error(f"Error in saveSourceExpired: {e}")
+        return False
+    finally:
+        cursor.close()
+        conn.close()
+
 def saveSourceUser(region: str, source_id: int, found_count: int, results: str):
     """매칭이 애매한(0 또는 2건 이상) 후보를 google-user에 등록합니다.
 
@@ -811,10 +833,12 @@ def getGoogleStatus(region: str):
         skipped = cursor.fetchone()[0]
         cursor.execute("SELECT COUNT(*) FROM `google-user` WHERE region = %s", (region,))
         user = cursor.fetchone()[0]
+        cursor.execute("SELECT COUNT(*) FROM `google-expired` WHERE region = %s", (region,))
+        expired = cursor.fetchone()[0]
 
         # 진행률은 처리 가능한(좌표 있는) 후보 기준으로 계산해 100%에 도달할 수 있게 함
         processable = total - coordless
-        done = processed + skipped + user
+        done = processed + skipped + user + expired
         remaining = max(processable - done, 0)
         percentage = round((done / processable * 100), 2) if processable > 0 else 0
         return {
@@ -825,6 +849,7 @@ def getGoogleStatus(region: str):
             "processed": processed,
             "skipped": skipped,
             "user": user,
+            "expired": expired,
             "remaining": remaining,
             "percentage": f"{percentage}%"
         }

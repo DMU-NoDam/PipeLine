@@ -7,6 +7,7 @@ import httpx
 import logging
 import json
 import re
+from typing import Optional
 
 # 모든 DB 접근은 repo.py를 통해서만 수행합니다.
 import repo
@@ -160,10 +161,37 @@ def name_matches(source_name: str, google_name: str) -> bool:
 
 
 # --- Google API 호출 (DB 접근 없음) ---
+class PlaceIdExpired(Exception):
+    """Place Details가 404 + 본문 "no longer valid"로 응답 — 저장된 Place ID가 만료됨."""
+    def __init__(self, place_id: str, message: str):
+        super().__init__(message)
+        self.place_id = place_id
+        self.message = message
+
+
+def _expired_message(response) -> Optional[str]:
+    """404 응답 본문이 Place ID 만료면 error.message를, 아니면 None을 반환합니다.
+
+    상태 코드만으로 판정하지 않는다 — 원인 모를 404를 만료로 조용히 버리지 않기 위해
+    본문의 error.status == NOT_FOUND 이고 message에 "no longer valid"가 있을 때만 만료로 본다.
+    """
+    if response.status_code != 404:
+        return None
+    try:
+        err = (response.json() or {}).get("error") or {}
+    except ValueError:
+        return None
+    message = err.get("message") or ""
+    if err.get("status") == "NOT_FOUND" and "no longer valid" in message.lower():
+        return message
+    return None
+
+
 async def fetch_place_details(place_id: str, language: str = "ko"):
     """google_id(place id)로 Place Details를 직접 조회합니다. (단건 반환)
 
-    NOTE: place id 만료(google_id expiry)는 현재 고려하지 않습니다. (todo 참고)
+    Place ID가 만료됐으면(404 + "no longer valid") PlaceIdExpired를 던진다 — 호출측이
+    google-expired에 기록하고 다음 후보로 넘어간다. 그 외 오류는 지금처럼 raise_for_status.
     """
     url = f"https://places.googleapis.com/v1/places/{place_id}"
     headers = {
@@ -177,6 +205,9 @@ async def fetch_place_details(place_id: str, language: str = "ko"):
         response = await client.get(url, headers=headers, params=params)
         response_data = response.json()
         logger.info(f"Google Place Details Response: Status={response.status_code}, Body={response_data}")
+        expired = _expired_message(response)
+        if expired is not None:
+            raise PlaceIdExpired(place_id, expired)
         response.raise_for_status()
         return response_data
 
@@ -334,6 +365,18 @@ async def process_google_data(region: str = TARGET_REGION, radius: float = DEFAU
     if google_id:
         try:
             place_raw = await fetch_place_details(google_id)
+        except PlaceIdExpired as e:
+            # 만료 ID는 기록하고 넘어간다 — 기록하지 않으면 findNextSource가 같은 후보를 계속 꺼낸다.
+            if not repo.saveSourceExpired(region, source_id, google_id, e.message):
+                raise HTTPException(status_code=500, detail=f"google-expired 저장 실패 (source_id={source_id})")
+            logger.info(f"[expired] source_id={source_id} google_id={google_id}: {e.message}")
+            return {
+                "status": "expired",
+                "message": f"source_id {source_id} Place ID 만료 → google-expired 등록",
+                "source_id": source_id,
+                "source_name": source_name,
+                "google_id": google_id,
+            }
         except Exception as e:
             logger.error(f"Google Place Details call failed (google_id={google_id}): {e}")
             raise HTTPException(status_code=502, detail=f"Google Place Details 호출 실패: {str(e)}")

@@ -35,6 +35,7 @@ Enrich existing `google` data by crawling blogs (Naver, Note 등) and official w
 | crawl | `crawl-result` | LLM 분석 최종 결과 (구 `crawl-{region}`) |
 | google_place_skip | `google-skip` | 사용자가 skip 판정한 장소 |
 | google_place_user | `google-user` | 사용자 판단이 필요한 장소 |
+| google_place_expired | `google-expired` | Place ID가 만료된 장소 (자동 기록) |
 | scanned_cells | `scanned_cells` | nearby.py 격자 스캔 재개 기록 (seed 시만) |
 
 > **DDL의 단일 출처는 [`schema.sql`](schema.sql)입니다.** 아래 표는 컬럼의 *의미*를 설명하며,
@@ -54,7 +55,7 @@ Enrich existing `google` data by crawling blogs (Naver, Note 등) and official w
 | `lat` | 좌표 y | DOUBLE | NULL |
 | `lon` | 좌표 x | DOUBLE | NULL |
 
-> **완료 여부 판단**: 이 테이블에는 **status 컬럼을 두지 않습니다.** 해당 후보가 처리되었는지는 `google`에 적재되었는지(`google.from_id` = `source.id`) 여부로 판단합니다. skip / 사용자판단은 `google-skip` / `google-user`로 관리합니다.
+> **완료 여부 판단**: 이 테이블에는 **status 컬럼을 두지 않습니다.** 해당 후보가 처리되었는지는 `google`에 적재되었는지(`google.from_id` = `source.id`) 여부로 판단합니다. skip / 사용자판단 / Place ID 만료는 `google-skip` / `google-user` / `google-expired`로 관리합니다.
 > **조회 가능 조건**: `google_id`가 있거나 (`lat` AND `lon`)가 있어야 합니다. **둘 다 없는 후보는 `findNextSource`가 영구 제외**합니다.
 > **UNIQUE(`region`, `google_id`)**: 지역별 중복 방지 + UPSERT 기반 수집 도구(`nearby.py`) 근거. **MySQL은 UNIQUE라도 NULL 다중 허용**이므로 google_id 없는 좌표-only 후보와 문제없이 공존한다.
 > **후보 리스트를 어디서·어떻게 채울지는 미정(TBD)입니다.** 아래는 **한 가지 방법(격자 스캔)**일 뿐입니다.
@@ -318,6 +319,21 @@ Google 적재 단계에서 후보(`source`)에 대한 판단 결과를 기록합
 
 > `searchNearby` 결과가 **0건일 때도 2건 이상과 동일하게 `-user`로** 들어갑니다(`found_count=0`, `results=[]`).
 
+**`google-expired`** (Place ID 만료 → 자동 기록, 사람 판단 아님)
+
+| 컬럼 | 설명 | 타입 | NULL |
+| :--- | :--- | :--- | :--- |
+| `id` | `source.id` 참조 | BIGINT | NOT NULL **[PK]** |
+| `region` | 지역 코드 | VARCHAR(50) | NOT NULL |
+| `google_id` | 만료된 Place ID | VARCHAR(255) | NULL |
+| `message` | 응답 본문 `error.message` | VARCHAR(500) | NULL |
+| `expired_at` | 기록 시각 | TIMESTAMP | NULL |
+
+- 격자 스캔 때 받은 Place ID가 시간이 지나 무효가 되면 Place Details가 **404 + 본문 `"The provided Place ID is no longer valid"`**로 응답합니다.
+- `google.py`는 **상태 코드와 본문을 함께 확인**해(`error.status == NOT_FOUND` 이고 message에 `no longer valid`) 만료일 때만 여기에 기록하고 `{"status": "expired"}`를 반환한 뒤 다음 후보로 넘어갑니다. 본문이 다른 404는 지금처럼 실패(502)로 남깁니다 — 원인 모를 404를 조용히 버리지 않기 위해서입니다.
+- 기록하지 않으면 `findNextSource`가 같은 후보를 계속 꺼내 적재가 멈춥니다(2026-10 source 1591 사례).
+- 만료 장소는 나중에 해당 셀을 재스캔해 새 ID로 다시 받습니다(`scan-todo.md`, 미구현).
+
 #### MySQL DDL
 > **DDL은 [`schema.sql`](schema.sql) 하나만 봅니다.** 이 문서에는 중복해서 적지 않습니다.
 > 지역은 테이블명이 아니라 `region` 컬럼으로 구분하며, DB는 `NoDam_crawl`입니다.
@@ -333,13 +349,14 @@ Google 적재 단계에서 후보(`source`)에 대한 판단 결과를 기록합
 모든 식별자는 `google.id`(이하 `place_id`)를 기준으로 합니다. **`osm_id`가 아닙니다.**
 
 **1. Google 적재용 (Google Place Populating) — `google.py`가 사용**
-- `findNextSource(region)`: 아직 적재/skip/user 되지 않은 `source` 후보 1건을 반환합니다(`region`으로 필터, `google_id` 포함). 완료 판단 = `google.from_id` 존재. **`google_id`도 좌표도 없는 후보는 조회 대상에서 제외.** `google-discard`는 보지 않습니다 — discard는 적재 이후 단계에서만 생기므로 `google.from_id` 조건에 이미 걸립니다.
+- `findNextSource(region)`: 아직 적재/skip/user/expired 되지 않은 `source` 후보 1건을 반환합니다(`region`으로 필터, `google_id` 포함). 완료 판단 = `google.from_id` 존재. **`google_id`도 좌표도 없는 후보는 조회 대상에서 제외.** `google-discard`는 보지 않습니다 — discard는 적재 이후 단계에서만 생기므로 `google.from_id` 조건에 이미 걸립니다.
 - `saveGooglePlace(region, source_id, place, periods)`: `google` INSERT 후 그 auto id로 `google-open`(영업시간)까지 저장합니다. 반환값은 새 `place_id`. **`place`에는 Google API 원본값만 담깁니다.**
 - `saveSourceSkip(region, source_id)`: 후보를 `google-skip`에 등록.
 - `saveSourceUser(region, source_id, found_count, results)`: 애매(0/2건+) 후보를 `google-user`에 등록(후보 JSON 포함).
+- `saveSourceExpired(region, source_id, google_id, message)`: Place ID가 만료된 후보를 `google-expired`에 등록.
 - `deleteSourceUser(region, source_id)`: 사용자 판단이 끝난 후보를 `-user`에서 제거.
 - `getSourceUsers(region)`: `-user` 대기 목록 조회.
-- `getGoogleStatus(region)`: 적재 진행 상황(전체/완료/스킵/사용자/남음/진행률).
+- `getGoogleStatus(region)`: 적재 진행 상황(전체/완료/스킵/사용자/만료/남음/진행률).
 
 **2. 크롤링 서비스용 (Crawling Services)**
 - `findNextPlace(region, site_name)`: 특정 사이트(`site_name`)에서 아직 크롤링하지 않은 대상의 상세 정보를 반환합니다. 검색어 언어는 `crawl-site.lang`으로 정해 `name_ko`/`name_jp`/`name_en` 중 하나를 반환합니다. skip/user는 `source.id` 기준이므로 `google.from_id`로 연결해 제외합니다.
