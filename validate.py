@@ -792,7 +792,12 @@ async def validate_one(payload: Optional[dict] = Body(None)):
 
     for r in rows:
         site = r["site_name"]
-        verified, conf, kept = verify_site(site, r.get("raw_data") or "", anchor)
+        # 크롤 실패 행(status=FALSE)은 raw_data가 "STATUS: FAIL - …"/"No URL" 같은 사유 문자열이라
+        # has_content()를 통과해 버린다 → 내용을 보지 않고 미통과로 기록한다.
+        if not r.get("status"):
+            verified, conf, kept = False, 0, ""
+        else:
+            verified, conf, kept = verify_site(site, r.get("raw_data") or "", anchor)
         repo.saveValidateResult(region, place_id, site, verified, conf, kept)
         if verified:
             verified_sites += 1
