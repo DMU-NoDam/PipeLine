@@ -125,11 +125,24 @@ class CliResult:
         return bool(self.error)
 
 
-def build_argv(prompt: str, agentic: bool = False) -> list:
-    """`<cmd> [플래그...] -p "<프롬프트>"` — 프롬프트는 항상 맨 뒤."""
+def build_argv(prompt: str, agentic: bool = False, model: Optional[str] = None) -> list:
+    """`<cmd> [플래그...] -p "<프롬프트>"` — 프롬프트는 항상 맨 뒤.
+
+    model: 이 호출만 모델을 바꾼다(siteService의 SITE_AI_MODEL). claude만 지원하고,
+    다른 프로바이더는 모델 플래그 규약을 모르므로 무시한다.
+    """
     p = provider()
     extra = p.agentic_args if agentic else p.analyze_args
-    return [p.command, *p.base_args, *extra, "-p", prompt]
+    base = list(p.base_args)
+    if model:
+        if p.name == "claude":
+            if "--model" in base:
+                i = base.index("--model")
+                del base[i:i + 2]
+            base = ["--model", model, *base]
+        else:
+            logger.warning(f"[!] {p.name}는 호출별 모델 지정을 지원하지 않습니다 — model={model} 무시.")
+    return [p.command, *base, *extra, "-p", prompt]
 
 
 def _timeout(agentic: bool, timeout: Optional[int]) -> int:
@@ -139,9 +152,10 @@ def _timeout(agentic: bool, timeout: Optional[int]) -> int:
 
 
 def run(prompt: str, agentic: bool = False, timeout: Optional[int] = None,
-        env: Optional[dict] = None, cwd: Optional[str] = None) -> CliResult:
+        env: Optional[dict] = None, cwd: Optional[str] = None,
+        model: Optional[str] = None) -> CliResult:
     """동기 1회성 호출. (llm.py, validate.py)"""
-    argv = build_argv(prompt, agentic)
+    argv = build_argv(prompt, agentic, model)
     limit = _timeout(agentic, timeout)
     start = time.time()
     try:
@@ -174,9 +188,10 @@ def run(prompt: str, agentic: bool = False, timeout: Optional[int] = None,
 
 
 async def run_async(prompt: str, agentic: bool = False, timeout: Optional[int] = None,
-                    env: Optional[dict] = None, cwd: Optional[str] = None) -> CliResult:
-    """비동기 1회성 호출. (siteService.py — MCP 크롤은 수십 초가 걸린다)"""
-    argv = build_argv(prompt, agentic)
+                    env: Optional[dict] = None, cwd: Optional[str] = None,
+                    model: Optional[str] = None) -> CliResult:
+    """비동기 1회성 호출. (siteService.py — 클릭 후보 선택용 단발 호출)"""
+    argv = build_argv(prompt, agentic, model)
     limit = _timeout(agentic, timeout)
     start = time.time()
     try:
