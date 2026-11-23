@@ -121,3 +121,322 @@ AD_HOSTS = (
 )
 
 
+# --- 3. 페이지에서 실행하는 JS ---
+# 판정 재료 (site.md §8). 오버레이 강제 제거(③) 뒤에 다시 잰다.
+DIAG_JS = r"""() => {
+  const r = { title: document.title || '' };
+  const b = document.querySelector('body');
+  r.frameset = !b && !!document.querySelector('frameset');
+  const m = document.querySelector('meta[http-equiv="refresh" i]');
+  if (m) {
+    const mm = /url\s*=\s*['"]?([^'";]+)/i.exec(m.content || '');
+    if (mm) { try { r.refresh = new URL(mm[1].trim(), location.href).href; } catch (e) {} }
+  }
+  if (!b) return r;
+  const vis = (b.innerText || '').replace(/\s+/g, ' ').trim();
+  let all = 0;
+  const w = document.createTreeWalker(b, NodeFilter.SHOW_TEXT, { acceptNode: n =>
+    n.parentElement && n.parentElement.closest('script,style,noscript,template,svg')
+      ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT });
+  while (w.nextNode()) all += w.currentNode.nodeValue.replace(/\s+/g, ' ').trim().length;
+  r.visibleLen = vis.length;
+  r.allLen = all;
+  r.hiddenRatio = all ? vis.length / all : 1;
+  const isOv = e => getComputedStyle(e).position === 'fixed' || e.matches('[role=dialog],[aria-modal=true],dialog[open]');
+  let hits = 0;
+  for (const [x, y] of [[.5, .5], [.3, .3], [.7, .3], [.3, .7], [.7, .7]]) {
+    for (let e = document.elementFromPoint(innerWidth * x, innerHeight * y);
+         e && e !== b && e !== document.documentElement; e = e.parentElement) {
+      if (isOv(e)) { hits++; break; }
+    }
+  }
+  r.centerHits = hits;
+  r.scrollLocked = [document.documentElement, b].some(e => /hidden|clip/.test(getComputedStyle(e).overflowY));
+  r.modalVisible = [...document.querySelectorAll('[role=dialog],[aria-modal=true],dialog[open]')].some(e => {
+    const rr = e.getBoundingClientRect(), cs = getComputedStyle(e);
+    return rr.width > 0 && rr.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none';
+  });
+  r.bodyChildren = [...b.children].filter(e => !/^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE|LINK)$/.test(e.tagName)).length;
+  r.spaEmpty = ['#app', '#root', '#__next', '#__nuxt'].some(s => {
+    const e = document.querySelector(s);
+    return e && (e.innerText || '').trim().length < 50;
+  });
+  r.noscriptLen = [...document.querySelectorAll('noscript')].map(n => n.textContent).join(' ')
+    .replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().length;
+  r.links = b.querySelectorAll('a[href]').length;
+  r.imgs = b.querySelectorAll('img').length;
+  return r;
+}"""
+
+# §7 sub uri 후보: 정리 전에 모든 <a href>를 문서 순서대로 수집.
+LINKS_JS = r"""() => [...document.querySelectorAll('a[href]')].map(a => {
+  let t = (a.innerText || a.textContent || '').replace(/\s+/g, ' ').trim();
+  if (!t) {
+    const img = a.querySelector('img[alt]');
+    t = (img && img.getAttribute('alt')) || a.getAttribute('title') || a.getAttribute('aria-label') || '';
+  }
+  return { href: a.href, text: t.slice(0, 80) };
+})"""
+
+# ② 동의·닫기 버튼 표시. 오버레이 안의 버튼만 — 본문 링크("OK" 등)를 잘못 눌러 페이지를 떠나지 않도록.
+#    ENTER·入場만은 본문이 짧은 스플래시 페이지에서 오버레이 밖이어도 허용.
+CONSENT_JS = r"""(opt) => {
+  const M = 'data-nodam-btn';
+  document.querySelectorAll('[' + M + ']').forEach(e => e.removeAttribute(M));
+  const b = document.body;
+  if (!b) return 0;
+  const re = new RegExp('^(?:' + opt.re + ')$', 'i');
+  const enterRe = /^(?:ENTER|入場|入る)$/i;
+  const short = (b.innerText || '').trim().length < opt.minChars;
+  const named = /cookie|consent|gdpr|modal|popup|overlay/i;
+  const inOverlay = el => {
+    for (let e = el; e && e !== b; e = e.parentElement) {
+      const cs = getComputedStyle(e);
+      if (cs.position === 'fixed' || cs.position === 'sticky'
+          || e.matches('[role=dialog],[aria-modal=true],dialog[open]')
+          || named.test((e.id || '') + ' ' + (typeof e.className === 'string' ? e.className : ''))) return true;
+    }
+    return false;
+  };
+  let n = 0;
+  for (const el of document.querySelectorAll('button,a,[role=button],input[type=button],input[type=submit]')) {
+    const t = (el.innerText || el.value || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+    if (!t || t.length > 20 || !re.test(t)) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width === 0 || r.height === 0) continue;
+    if (!inOverlay(el) && !(short && enterRe.test(t))) continue;
+    el.setAttribute(M, String(n));
+    el.removeAttribute('target');
+    if (++n >= opt.max) break;
+  }
+  return n;
+}"""
+
+# ③ 오버레이 강제 제거 (CSS가 살아 있을 때). 페이지 텍스트 절반 이상을 품은 요소는
+#    fullpage류 레이아웃의 본문 컨테이너일 수 있어 지우지 않는다.
+OVERLAY_JS = r"""(opt) => {
+  const b = document.body;
+  if (!b) return 0;
+  const vw = innerWidth, vh = innerHeight;
+  const named = /cookie|consent|gdpr|modal|popup|overlay|banner/i;
+  const bodyLen = (b.innerText || '').length || 1;
+  let removed = 0;
+  for (const el of [...b.querySelectorAll('*')]) {
+    if (!el.isConnected) continue;
+    if (el.shadowRoot) {
+      const fixed = [...el.shadowRoot.querySelectorAll('*')].some(c => getComputedStyle(c).position === 'fixed');
+      if (fixed) { el.remove(); removed++; continue; }
+    }
+    const cs = getComputedStyle(el);
+    const dialog = el.matches('[role=dialog],[aria-modal=true],dialog[open]');
+    if (!dialog && cs.position !== 'fixed' && cs.position !== 'sticky') continue;
+    if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+    const r = el.getBoundingClientRect();
+    const w = Math.max(0, Math.min(r.right, vw) - Math.max(r.left, 0));
+    const h = Math.max(0, Math.min(r.bottom, vh) - Math.max(r.top, 0));
+    const cover = (w * h) / (vw * vh);
+    const z = parseInt(cs.zIndex, 10) || 0;
+    const isNamed = named.test((el.id || '') + ' ' + (typeof el.className === 'string' ? el.className : ''));
+    if (!(dialog || cover >= opt.cover || z > opt.zindex || isNamed)) continue;
+    if ((el.innerText || '').length > bodyLen * 0.5) continue;
+    el.remove();
+    removed++;
+  }
+  for (const e of [document.documentElement, b]) {
+    e.style.overflow = 'auto';
+    if (getComputedStyle(e).position === 'fixed') e.style.position = 'static';
+  }
+  return removed;
+}"""
+
+# AI 후보 수집 + data-nodam-cand 표시 (site.md §9). 클릭은 코드가 이 표시로 한다.
+CANDIDATES_JS = r"""(opt) => {
+  const M = 'data-nodam-cand';
+  document.querySelectorAll('[' + M + ']').forEach(e => e.removeAttribute(M));
+  const b = document.body;
+  if (!b) return [];
+  const shown = el => {
+    const r = el.getBoundingClientRect(), cs = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none';
+  };
+  const isOv = el => getComputedStyle(el).position === 'fixed' || el.matches('[role=dialog],[aria-modal=true],dialog[open]');
+  let roots = [b];
+  if (opt.mode === 'overlay') {
+    const ov = [...b.querySelectorAll('*')].filter(e => isOv(e) && shown(e));
+    if (ov.length) roots = ov;
+  }
+  const SEL = 'a, button, [role=button], [role=menuitem], [onclick], input[type=submit], input[type=button]';
+  const seen = new Set(), list = [];
+  const push = el => { if (!seen.has(el)) { seen.add(el); list.push(el); } };
+  for (const r of roots) {
+    r.querySelectorAll(SEL).forEach(push);
+    if (opt.mode === 'overlay') continue;
+    for (const el of r.querySelectorAll('div,span,li,img,p')) {
+      if (seen.has(el) || el.closest(SEL)) continue;
+      if (getComputedStyle(el).cursor !== 'pointer') continue;
+      const p = el.parentElement;
+      if (p && getComputedStyle(p).cursor === 'pointer') continue;  // 상속된 pointer는 부모만
+      push(el);
+    }
+  }
+  const out = [];
+  for (const el of list) {
+    const tag = el.tagName.toLowerCase();
+    const rawHref = tag === 'a' ? (el.getAttribute('href') || '').trim() : '';
+    // sub에서 링크는 클릭하지 않고 URL로 바로 여므로 숨은 메뉴(햄버거) 링크도 받는다.
+    if (!shown(el) && !(opt.mode === 'sub' && rawHref)) continue;
+    let text = (el.innerText || el.value || el.textContent || '').replace(/\s+/g, ' ').trim();
+    if (!text) { const img = el.querySelector('img[alt]'); text = (img && img.getAttribute('alt')) || ''; }
+    const label = (el.getAttribute('aria-label') || el.getAttribute('title')
+                   || (tag === 'img' ? el.getAttribute('alt') : '') || '').trim();
+    if (!text && !label) continue;
+    const nav = el.closest('nav,header,[role=navigation]') ? 0 : 1;
+    out.push({ el, tag, text: text.slice(0, 40), label: label.slice(0, 40),
+               href: rawHref ? el.href : '', rawHref, nav });
+  }
+  if (opt.mode === 'sub') out.sort((x, y) => x.nav - y.nav);   // 메뉴 영역 우선 (안정 정렬)
+  return out.slice(0, opt.limit).map((c, i) => {
+    c.el.setAttribute(M, String(i));
+    c.el.removeAttribute('target');
+    return { i, tag: c.tag, text: c.text, label: c.label, href: c.href, rawHref: c.rawHref };
+  });
+}"""
+
+# §6 정리·추출. A(숨김 표시)만 라이브 DOM에서 하고 나머지는 body 사본에서 한다
+# → 라이브 DOM이 남아 있어 추출 뒤에도 후보 클릭이 가능하다.
+# 출력이 텍스트라 C(속성 제거)는 텍스트 변환 단계(F)에서 자연히 처리된다.
+EXTRACT_JS = r"""(opt) => {
+  const body = document.body;
+  if (!body || body.tagName !== 'BODY') return null;
+  const norm = s => (s || '').replace(/\s+/g, ' ').trim();
+  const noiseI = new RegExp(opt.noiseI, 'i'), noiseCS = new RegExp(opt.noiseCS);
+  const isNoise = s => noiseI.test(s) || noiseCS.test(s);
+  const adToken = new RegExp(opt.adToken, 'i');
+  const host = h => (h || '').toLowerCase().replace(/^www\./, '');
+  const myHost = host(location.hostname);
+
+  // 헤더 수집
+  const meta = { title: norm(document.title) };
+  const desc = document.querySelector('meta[name="description" i]');
+  if (desc && desc.content) meta.description = norm(desc.content);
+  for (const m of document.querySelectorAll('meta[property^="og:"]')) {
+    const k = m.getAttribute('property');
+    if (!/^og:(image|url)/.test(k) && m.content) meta[k] = norm(m.content);
+  }
+
+  // A. 숨김 요소 표시 (CSS가 살아 있을 때만 판별 가능)
+  const HIDE = 'data-nodam-hide';
+  for (const el of body.querySelectorAll('*')) {
+    const cs = getComputedStyle(el);
+    if (cs.display === 'none' || cs.visibility === 'hidden' || el.getAttribute('aria-hidden') === 'true')
+      el.setAttribute(HIDE, '');
+  }
+  const root = body.cloneNode(true);
+  body.querySelectorAll('[' + HIDE + ']').forEach(el => el.removeAttribute(HIDE));
+  root.querySelectorAll('[' + HIDE + ']').forEach(el => el.remove());
+
+  // ④ 광고 요소 (class·id가 남아 있을 때)
+  root.querySelectorAll('ins.adsbygoogle, [id^="google_ads"]').forEach(el => el.remove());
+  for (const el of [...root.querySelectorAll('*')]) {
+    const toks = [...el.classList];
+    if (el.id) toks.push(el.id);
+    if (toks.some(t => adToken.test(t))) el.remove();
+  }
+  // ④ 외부 링크 위주 블록 (제휴 배너·SNS 위젯). 본문이 긴 블록은 링크 텍스트 비율로 보호.
+  for (const el of [...root.querySelectorAll('div,ul,ol,section,table,p')].reverse()) {
+    if (!root.contains(el)) continue;
+    const as = [...el.querySelectorAll('a[href]')];
+    if (as.length < 3) continue;
+    let ext = 0, linkText = 0;
+    for (const a of as) {
+      linkText += norm(a.textContent).length;
+      try {
+        const u = new URL(a.getAttribute('href'), location.href);
+        if (/^https?:$/.test(u.protocol) && host(u.hostname) !== myHost) ext++;
+      } catch (e) {}
+    }
+    const total = norm(el.textContent).length;
+    if (ext / as.length >= opt.extRatio && (total <= 20 || linkText / total >= 0.5)) el.remove();
+  }
+
+  // U3. 경로 표시(breadcrumb) — class·id·aria로 판별 (pankuzu·topicpath는 일본 사이트 관용명)
+  root.querySelectorAll('[class*=breadcrumb i],[id*=breadcrumb i],[aria-label*=breadcrumb i],'
+    + '[class*=pankuzu i],[id*=pankuzu i],[class*=topicpath i],[id*=topicpath i]').forEach(el => el.remove());
+  // U1. 폼 블록: 입력 컨트롤만 지우면 라벨(チェックイン日·大人 1 등)이 남는다 → 컨트롤을 품은
+  //     작은 블록(텍스트 200자 미만)을 통째로. body 전체를 감싼 <form>(ASP.NET)은 200자에서 멈춘다.
+  for (const c of [...root.querySelectorAll('input:not([type=hidden]),select,textarea')]) {
+    if (!root.contains(c)) continue;
+    let blk = c;
+    while (blk.parentElement && blk.parentElement !== root && norm(blk.parentElement.textContent).length < 200)
+      blk = blk.parentElement;
+    blk.remove();
+  }
+
+  // B. 노이즈 태그 + 이미지 → alt 텍스트
+  root.querySelectorAll(opt.dropTags).forEach(el => el.remove());
+  root.querySelectorAll('img').forEach(img => {
+    const alt = norm(img.getAttribute('alt'));
+    img.replaceWith(alt ? ' [img: ' + alt + '] ' : '');
+  });
+
+  // D. 섹션 노이즈: 제목(h1~h3)에 노이즈 키워드 → 같은 부모 안에서 다음 동급 이상 제목 전까지 제거
+  for (const h of [...root.querySelectorAll('h1,h2,h3')]) {
+    if (!root.contains(h) || !isNoise(norm(h.textContent))) continue;
+    const lvl = +h.tagName[1];
+    let head = h;   // 제목만 감싼 래퍼(<div><h2>NEWS</h2></div>)는 래퍼 단위로 본다
+    while (head.parentElement && head.parentElement !== root && head.parentElement.children.length === 1)
+      head = head.parentElement;
+    const stop = n => /^H[1-3]$/.test(n.tagName)
+      ? +n.tagName[1] <= lvl
+      : [...n.querySelectorAll('h1,h2,h3')].some(x => +x.tagName[1] <= lvl);
+    let n = head.nextElementSibling;
+    while (n && !stop(n)) { const nx = n.nextElementSibling; n.remove(); n = nx; }
+    head.remove();
+  }
+
+  // E·F. 텍스트화: 블록 경계에서 줄바꿈, 제목은 '# ', 표 칸은 ' | '
+  const BLOCK = new Set(['ADDRESS', 'ARTICLE', 'BLOCKQUOTE', 'DD', 'DIV', 'DL', 'DT', 'FIGCAPTION', 'FIGURE',
+    'FORM', 'FIELDSET', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'HR', 'LI', 'MAIN', 'OL', 'P', 'PRE', 'SECTION',
+    'TABLE', 'TR', 'UL', 'CAPTION', 'SUMMARY', 'DETAILS']);
+  // 화면 조각 줄 제거: U2 링크로만 된 짧은 줄(詳細を見る·もっと見る·메뉴 글자), U4 숫자·기호만
+  // (슬라이더 번호, 지도 ＋/ー, 50m — 시각 15:00은 남김), U5 한 줄 전체가 이미지 alt(로고·배너)
+  const SYMBOLS = /^[\d\s０-９.,、。/／\-–—~～+＋ー−×<>＜＞|・…※()（）\[\]]+$/;
+  const SCALE = /^\d+\s*(m|km)$/i;
+  const IMG_ONLY = /^(\[img: [^\]]*\]\s*)+$/;
+  const out = [];
+  let line = '', plain = 0;   // plain: 이 줄에서 링크 밖에 있던 글자 수
+  const flush = () => {
+    const t = norm(line).replace(/^\|\s*/, '');
+    const linkOnly = plain === 0;
+    line = ''; plain = 0;
+    if (!t || /^#+$/.test(t)) return;
+    const body = t.replace(/^#+\s*/, '');
+    if (linkOnly && body.length <= 15) return;
+    // 숫자·기호 줄은 6자 이하만 (슬라이더 번호·지도 ＋/ー). 전화번호(03-5708-0108)·시각(15:00)은 남긴다.
+    if ((SYMBOLS.test(body) && body.length <= 6 && !/[:：]/.test(body)) || SCALE.test(body) || IMG_ONLY.test(body)) return;
+    out.push(t);
+  };
+  const walk = (n, inA) => {
+    if (n.nodeType === 3) { line += n.nodeValue; if (!inA) plain += norm(n.nodeValue).length; return; }
+    if (n.nodeType !== 1) return;
+    const tag = n.tagName;
+    if (tag === 'BR') { flush(); return; }
+    const block = BLOCK.has(tag);
+    if (block) flush();
+    if (/^H[1-6]$/.test(tag)) line += '#'.repeat(+tag[1]) + ' ';
+    else if (tag === 'TD' || tag === 'TH') line += ' | ';
+    // tel:·mailto: 링크는 내용(전화번호 등)이라 링크로 치지 않는다
+    const nav = tag === 'A' && !/^\s*(tel|mailto):/i.test(n.getAttribute('href') || '');
+    for (const c of n.childNodes) walk(c, inA || nav);
+    if (block) flush();
+  };
+  walk(root, false);
+  flush();
+  return { meta, text: out.join('\n') };
+}"""
+
+SCROLL_JS = "() => window.scrollBy(0, window.innerHeight * 2)"
+SCROLL_TOP_JS = "() => window.scrollTo(0, 0)"
+CLICK_FALLBACK_JS = "(i) => { const e = document.querySelector('[data-nodam-cand=\"' + i + '\"]'); if (e) { e.click(); return true; } return false; }"
+
+
