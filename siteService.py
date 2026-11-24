@@ -440,3 +440,114 @@ SCROLL_TOP_JS = "() => window.scrollTo(0, 0)"
 CLICK_FALLBACK_JS = "(i) => { const e = document.querySelector('[data-nodam-cand=\"' + i + '\"]'); if (e) { e.click(); return true; } return false; }"
 
 
+# --- 4. URL 규칙 (site.md §7) ---
+def _host(url: str) -> str:
+    try:
+        h = urlsplit(url).hostname or ""
+    except ValueError:
+        return ""
+    return h.lower().removeprefix("www.")
+
+
+def _link_key(url: str) -> str:
+    """중복 비교용 키: 호스트(www 무시) + 끝 / 제거한 경로 + 정렬한 쿼리. 앵커는 버린다."""
+    try:
+        p = urlsplit(url)
+    except ValueError:
+        return url
+    q = urlencode(sorted(parse_qsl(p.query)))
+    return f"{_host(url)}{p.path.rstrip('/') or '/'}" + (f"?{q}" if q else "")
+
+
+def _scope_prefix(url: str) -> str:
+    """경로 제한 기준. brand.jp/shop/shibuya(/) → /shop/shibuya/, 루트·generic 1단(/top/) → /"""
+    path = urlsplit(url).path or "/"
+    if not path.endswith("/"):
+        head, _, last = path.rpartition("/")
+        path = f"{head}/" if "." in last else f"{path}/"
+    segs = [s for s in path.split("/") if s]
+    if not segs or (len(segs) == 1 and segs[0].lower() in GENERIC_TOP_DIRS):
+        return "/"
+    return path
+
+
+def _is_noise(s: str) -> bool:
+    return bool(s) and bool(_NOISE_I.search(s) or _NOISE_CS.search(s))
+
+
+def _uri_text(url: str) -> str:
+    p = urlsplit(url)
+    return unquote(p.path + (f"?{p.query}" if p.query else ""))
+
+
+def _excluded(url: str, text: str, scope_url: str, hosts: set) -> bool:
+    """§7 후보 제외 규칙. 키워드 매칭과는 별개."""
+    try:
+        p = urlsplit(url)
+    except ValueError:
+        return True
+    if p.scheme not in ("http", "https") or _host(url) not in hosts:
+        return True
+    if FILE_EXT.search(p.path) or _link_key(url) == _link_key(scope_url):
+        return True
+    prefix = _scope_prefix(scope_url)
+    if prefix != "/" and not (p.path or "/").startswith(prefix):
+        return True
+    uri = _uri_text(url)
+    return _is_noise(text) or _is_noise(uri) or bool(_NOISE_URI_SEG.search(uri.lower()))
+
+
+def _path_key(url: str) -> Optional[str]:
+    """쿼리를 뺀 경로 키. 쿼리가 페이지를 구분하는 경우(사이트 루트, *.php, ?page_id=·?p=)는 None
+    → 이 키로 묶지 않는다. 그 외 같은 경로의 쿼리 차이(floor-guide.html?area=7/8/9)는 같은 페이지의 탭으로 본다."""
+    p = urlsplit(url)
+    path = p.path.rstrip("/") or "/"
+    keys = {k.lower() for k, _ in parse_qsl(p.query)}
+    if not keys or path == "/" or path.endswith(".php") or keys & {"page_id", "p"}:
+        return None
+    return f"{_host(url)}{path}"
+
+
+def select_subs(links: list, scope_url: str, hosts: set) -> list:
+    """키워드에 걸린 링크를 문서 순서대로 최대 MAX_SUBPAGES개. AI가 꺼졌거나 실패했을 때의 대체 경로."""
+    picked, seen, seen_path = [], {_link_key(scope_url)}, set()
+    for ln in links:
+        url, text = ln.get("href") or "", ln.get("text") or ""
+        key = _link_key(url)
+        if key in seen or _excluded(url, text, scope_url, hosts):
+            continue
+        pkey = _path_key(url)
+        if pkey and pkey in seen_path:
+            continue
+        if SUB_KW.search(text) or SUB_KW.search(_uri_text(url)):
+            seen.add(key)
+            if pkey:
+                seen_path.add(pkey)
+            picked.append(url.split("#")[0])
+            if len(picked) >= MAX_SUBPAGES:
+                break
+    return picked
+
+
+def classify(status: Optional[int], diag: dict) -> str:
+    """§8 판정. 처음 걸리는 것 하나 (no_sub는 sub 선택 후 따로 판정)."""
+    if (status and status >= 400) or ERROR_TITLE.search(diag.get("title") or ""):
+        return "error_page"
+    if diag.get("frameset"):
+        return "frameset"
+    vis = diag.get("visibleLen", 0)
+    hits = diag.get("centerHits", 0)
+    # 스크롤 잠금은 본문을 내부 스크롤 컨테이너에 두는 정상 사이트도 걸려서, 중앙 덮임과 함께일 때만 본다.
+    if ((diag.get("allLen", 0) >= MIN_CHARS and diag.get("hiddenRatio", 1) < HIDDEN_TEXT_RATIO)
+            or hits >= 3 or diag.get("modalVisible")
+            or (diag.get("scrollLocked") and hits >= 1)):
+        return "overlay"
+    if vis < MIN_CHARS and (
+            diag.get("bodyChildren", 0) <= MIN_BODY_CHILDREN
+            or diag.get("spaEmpty")
+            or (diag.get("noscriptLen", 0) > 0 and vis < 50)
+            or (vis < 100 and diag.get("links", 0) <= 2 and diag.get("imgs", 0) >= 1)):
+        return "not_rendered"
+    return "ok"
+
+
