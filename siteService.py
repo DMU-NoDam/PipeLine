@@ -774,3 +774,214 @@ class SiteCrawler:
         return text
 
     # --- AI ---
+    async def _candidates(self, page, mode: str, scope_url: str, hosts: set, links: list = None) -> list:
+        """AI 후보. sub 모드의 링크는 ③(오버레이 제거) **전에** 모은 links로 만든다 —
+        고정(fixed) 헤더의 메뉴 링크가 ③에서 지워져 라이브 DOM에는 없기 때문.
+        라이브 DOM(CANDIDATES_JS)에서는 href 없는 클릭 요소(JS 메뉴)만 받는다."""
+        raw = await _eval(page.main_frame, CANDIDATES_JS, {"mode": mode, "limit": 200}) or []
+        if mode != "sub":
+            return [{**c, "kind": "click"} for c in raw][:AI_MAX_CANDIDATES]
+
+        out, by_key, seen_path = [], {}, set()
+        for ln in links or []:
+            url, text = ln.get("href") or "", (ln.get("text") or "")[:40]
+            if _excluded(url, text, scope_url, hosts):
+                continue
+            key, pkey = _link_key(url), _path_key(url)
+            if key in by_key:   # 같은 링크가 여러 번(READ MORE / 客室) → 다른 글자를 label로 합쳐 뜻을 살린다
+                c = by_key[key]
+                if text and text != c["text"] and text not in c["label"]:
+                    c["label"] = f'{c["label"]} / {text}'.strip(" /")[:60]
+                continue
+            if pkey and pkey in seen_path:
+                continue
+            if pkey:
+                seen_path.add(pkey)
+            c = {"i": None, "tag": "a", "text": text, "label": "", "href": url, "kind": "link"}
+            by_key[key] = c
+            out.append(c)
+        for c in raw:   # href 없는 클릭 요소만 (링크는 위에서 처리)
+            rh = c.get("rawHref") or ""
+            if rh and not rh.startswith("#") and not rh.lower().startswith("javascript:"):
+                continue
+            t = c["text"] or c["label"]
+            if _is_noise(t) or re.fullmatch(r"[\d\s.,/／\-–~～+＋ー<>＜＞|・…]+|prev|next|page top", t, re.I):
+                continue   # 슬라이더 번호·이전/다음 버튼은 하위 페이지가 아니다
+            out.append({**c, "kind": "click"})
+        return out[:AI_MAX_CANDIDATES]
+
+    async def _ask(self, run: _Run, reason: str, url: str, title: str, cands: list, name: str = ""):
+        """→ (picks, ok). ok=False면 호출·응답 형식 실패 — 호출부가 대체 경로를 탄다."""
+        lines = []
+        for k, c in enumerate(cands):
+            s = f'[{k}] {c["tag"]} "{c["text"]}"'
+            if c["label"] and c["label"] != c["text"]:
+                s += f' ({c["label"]})'
+            if c["kind"] == "link":
+                s += f" → {_uri_text(c['href'])}"
+            lines.append(s)
+        situation, goal, fmt = AI_TASKS[reason]
+        prompt = AI_PROMPT.format(situation=situation, goal=goal, fmt=fmt, name=name or "(미상)",
+                                  url=url, title=title, cands="\n".join(lines))
+        run.ai_calls += 1
+        res = await llm_cli.run_async(prompt, agentic=False, timeout=AI_TIMEOUT, model=AI_MODEL or None)
+        reply = res.stdout.strip() if res.ok else ""
+        if not res.ok:
+            logger.error(f"[site-ai] {reason} 호출 실패: {res.error or res.stderr.strip()[:300]}")
+        picks = parse_click(reply, len(cands), MAX_SUBPAGES if reason == "sub" else 1)
+        ok = picks is not None
+        picks = picks or []
+        logger.info(f"[site-ai] {reason} 후보 {len(cands)}개 → {picks if ok else '응답 실패'} ({res.duration:.1f}s)")
+        run.trace.append({"step": "ai", "reason": reason, "candidates": lines,
+                          "reply": reply[:500], "picked": picks, "ok": ok})
+        return picks, ok
+
+    async def _click(self, frame, i: int) -> bool:
+        try:
+            await frame.click(f'[data-nodam-cand="{i}"]', timeout=3000)
+            return True
+        except Exception:
+            return bool(await _eval(frame, CLICK_FALLBACK_JS, i))   # 가려진 요소 등은 JS click
+
+    # --- 한 건 ---
+    async def crawl(self, url: str, name: str = "") -> CrawlResult:
+        await self._ensure_browser()
+        ctx = await self.browser.new_context(
+            user_agent=UA, locale="ja-JP", viewport={"width": 1280, "height": 900},
+            extra_http_headers={"Accept-Language": "ja,en;q=0.8"},
+            ignore_https_errors=True,   # 인증서가 깨진 구형 사이트가 많다
+        )
+        await ctx.route("**/*", _route)
+        page = await ctx.new_page()
+        run = _Run()
+        try:
+            return await self._crawl(page, url, run, name)
+        finally:
+            await ctx.close()
+
+    async def _crawl(self, page, url: str, run: _Run, name: str = "") -> CrawlResult:
+        resp = await page.goto(url, wait_until="domcontentloaded", timeout=GOTO_TIMEOUT)
+        status = resp.status if resp else None
+        targets, links, diag = await self._prepare(page)
+        reason = first = classify(status, diag)
+        run.trace.append({"step": "diag", "url": page.url, "status": status, "reason": reason, "diag": diag})
+
+        if reason == "error_page":
+            return CrawlResult(False, f"STATUS: FAIL - error_page (HTTP {status})", reason, run.ai_calls, 0, run.trace)
+
+        hosts = {_host(url), _host(page.url)}   # 리다이렉트로 도메인이 바뀐 경우까지 같은 사이트
+
+        # 2·3: 오버레이 / 미렌더 → AI가 고른 요소를 클릭하고 다시 판정
+        if reason == "not_rendered":
+            await page.wait_for_timeout(3000)   # 느린 SPA는 기다리면 풀린다 — AI 전에 한 번
+            targets, more, diag = await self._prepare(page)
+            links += more
+            reason = classify(None, diag)
+        while reason in ("overlay", "not_rendered") and run.can_ask():
+            cands = await self._candidates(page, reason, page.url, hosts)
+            if not cands:
+                break
+            picks, _ = await self._ask(run, reason, page.url, diag.get("title", ""), cands, name)
+            if not picks or not await self._click(page.main_frame, cands[picks[0]]["i"]):
+                break
+            await asyncio.sleep(1.0)
+            targets, more, diag = await self._prepare(page)
+            links += more
+            hosts.add(_host(page.url))
+            reason = classify(None, diag)
+            run.trace.append({"step": "diag", "url": page.url, "reason": reason, "diag": diag})
+
+        # 4: sub uri — AI가 링크 목록을 보고 고른다. AI가 꺼졌거나 실패하면 키워드 규칙(select_subs).
+        #    AI가 빈 배열을 주면 한 페이지짜리 사이트로 보고 main만 쓴다.
+        #    (frameset은 main frame에 후보가 없어 키워드 규칙으로 간다)
+        scope_url = page.url
+        kw_subs = select_subs(links, scope_url, hosts)
+        if not kw_subs and not diag.get("frameset") and first == "ok":
+            first = "no_sub"   # 기록용: 키워드로는 못 찾은 사이트
+        subs, clicks, ai_ok = [], [], False
+        if not diag.get("frameset") and run.can_ask():
+            cands = await self._candidates(page, "sub", scope_url, hosts, links)
+            if cands:
+                picks, ai_ok = await self._ask(run, "sub", page.url, diag.get("title", ""), cands, name)
+                for k in picks:
+                    c = cands[k]
+                    if c["kind"] == "link":
+                        subs.append(c["href"].split("#")[0])
+                    else:
+                        clicks.append(c)
+        if not ai_ok:
+            subs = kw_subs
+
+        # 3: main 정리·추출 (라이브 DOM은 보존되므로 이후 후보 클릭 가능)
+        meta, main_text = await self._extract(targets)
+        if not meta.get("title"):
+            meta["title"] = diag.get("title", "")
+        pages = [(page.url, main_text)]
+
+        # AI가 고른 클릭 요소: 클릭 → URL이 바뀌면 새 페이지, 그대로면 바뀐 DOM을 sub로
+        for n, c in enumerate(clicks):
+            try:
+                if n > 0:   # 이전 클릭으로 떠났으니 main으로 돌아와 후보를 다시 표시하고 같은 요소를 찾는다
+                    await page.goto(scope_url, wait_until="domcontentloaded", timeout=GOTO_TIMEOUT)
+                    await self._settle(page)
+                    await self._dismiss(page, page.main_frame)
+                    again = await _eval(page.main_frame, CANDIDATES_JS, {"mode": "sub", "limit": 200}) or []
+                    same = next((a for a in again if (a["tag"], a["text"], a["label"]) == (c["tag"], c["text"], c["label"])), None)
+                    if not same:
+                        logger.info(f"[site] 클릭 후보 재발견 실패: {c['text']}")
+                        continue
+                    c = {**c, "i": same["i"]}
+                before = page.url
+                if not await self._click(page.main_frame, c["i"]):
+                    continue
+                await asyncio.sleep(1.0)
+                moved = _link_key(page.url) != _link_key(before)
+                if moved:
+                    tg, _, _ = await self._prepare(page)
+                else:
+                    tg = [page.main_frame]
+                _, text = await self._extract(tg)
+                pages.append((page.url if moved else f"{before} [click: {c['text'] or c['label']}]", text))
+            except Exception as e:
+                logger.info(f"[site] 클릭 sub 실패 ({c['text']}): {type(e).__name__}: {e}")
+
+        # sub 페이지: 1→2→3. 하나가 실패해도 건너뛴다.
+        for sub in subs:
+            try:
+                text = await self._open_extract(page, sub)
+                if text:
+                    pages.append((page.url, text))
+            except Exception as e:
+                logger.info(f"[site] sub 실패 {sub}: {type(e).__name__}: {e}")
+
+        raw, body_len, n_pages = compose(meta, pages)
+        if body_len < MIN_CHARS:
+            return CrawlResult(False, f"STATUS: FAIL - {first} (len={body_len})", first, run.ai_calls, n_pages, run.trace)
+        return CrawlResult(True, raw, first, run.ai_calls, n_pages, run.trace)
+
+
+def compose(meta: dict, pages: list):
+    """§10 raw_data 형식. 앞 페이지에 나온 줄(공통 문구)은 뒤 페이지에서 뺀다.
+    같은 페이지 안에서는 30자 이상 긴 줄의 반복(플랜마다 붙는 예약 규정 등)만 뺀다.
+    짧은 반복(가격·시간)은 항목마다 의미가 있어 둔다.
+    → (raw, 본문 길이 합, 실린 페이지 수)
+    """
+    seen, parts, body_len = set(), [], 0
+    for url, text in pages:
+        lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+        kept, here = [], set()
+        for ln in lines:
+            if ln in seen or (len(ln) >= 30 and ln in here):
+                continue
+            here.add(ln)
+            kept.append(ln)
+        seen.update(lines)
+        body = "\n".join(kept)[:MAX_PAGE_CHARS]
+        if body:
+            parts.append(f"=== {url} ===\n{body}")
+            body_len += len(body)
+    head = ["=== META ==="] + [f"{k}: {v}" for k, v in meta.items() if v]
+    raw = "\n".join(head + parts)[:MAX_TOTAL_CHARS]
+    return raw, body_len, len(parts)
+
+
